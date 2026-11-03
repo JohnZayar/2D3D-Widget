@@ -3,6 +3,9 @@ package com.example.myanmar2d
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,13 +20,17 @@ import java.util.Locale
  * next draw (GLO draws on the 1st and 16th of every month). Uses the phone's own
  * local clock for period calculation - no timezone conversion.
  *
- * Source order (v1.3.7 - Po's "fast link" fix, 2026-10-22): the official GLO
+ * Source order (v1.3.7 - Po's "fast link" fix, 2026-10-22; v1.3.9 - Thairath
+ * added and all three raced in parallel, 2026-11-01): the official GLO
  * checking API only publishes the first prize up to ~2 HOURS after the live
  * broadcast ends, which is why the 3D number used to appear so late. The fast
  * Thai news portals post it within minutes, so fetchAndFreeze now tries:
  *   1. Sanook  GET https://news.sanook.com/lotto/check/DDMMYYYY/ (Buddhist year)
  *   2. Kapook  GET https://lottery.kapook.com/check (latest draw; date-validated)
- *   3. GLO     POST https://www.glo.or.th/api/checking/getLotteryResult
+ *   3. Thairath GET https://www.thairath.co.th/lottery (latest draw; date-validated;
+ *      first prize renders as "4, 2, 3, 2, 2, 4" after the 6,000,000 label)
+ *   v1.3.9: the three race in parallel, first valid result wins.
+ *   4. GLO     POST https://www.glo.or.th/api/checking/getLotteryResult
  *              Body: {"date":"DD","month":"MM","year":"YYYY"}
  * GLO stays as the official confirmation: when a fast-sourced result is cached
  * without a last-2 yet, a later call retries GLO once to complete the record.
@@ -96,9 +103,9 @@ object GloRepository {
      * True during the window when a draw's result is about to be published:
      * a draw day (1st/16th) from 14:30 local time onwards. The first prize
      * is announced near the end of the afternoon live draw (~15:17 Myanmar
-     * time), but the official API can lag the broadcast — so during this
-     * window callers should poll [fetchAndFreeze] about once a minute
-     * instead of every 15 minutes, and stop as soon as
+     * time), but the portals publish at slightly different moments - so during
+     * this window callers should poll [fetchAndFreeze] about every 30 seconds
+     * (v1.3.9; was once a minute) instead of every 15 minutes, and stop as soon as
      * [hasCurrentPeriodResult] turns true.
      */
     fun isDrawPending(now: Calendar = Calendar.getInstance()): Boolean {
@@ -188,10 +195,11 @@ object GloRepository {
         val month = "%02d".format(periodCal.get(Calendar.MONTH) + 1)
         val year = "%04d".format(periodCal.get(Calendar.YEAR))
 
-        // Fast sources first (Sanook -> Kapook): they publish the first prize
-        // within minutes of the broadcast, while the official GLO API below
-        // can lag ~2 hours. Skipped when this period is already cached (that
-        // path falls through to GLO to fill in the missing last-2).
+        // Fast sources (Sanook, Kapook, Thairath - raced in parallel, v1.3.9):
+        // they publish the first prize within minutes of the broadcast, while
+        // the official GLO API below can lag ~2 hours. Skipped when this
+        // period is already cached (that path falls through to GLO to fill
+        // in the missing last-2).
         if (cached?.drawDateKey != periodKey) {
             val fast = fetchFastFirstPrize(day, month, year)
             if (fast != null) {
@@ -290,11 +298,41 @@ object GloRepository {
         null
     }
 
-    /** First prize (6 digits) from the fast portals, or null if neither has it yet. */
-    private fun fetchFastFirstPrize(day: String, month: String, yearCE: String): String? {
-        fetchFromSanook(day, month, yearCE)?.let { return it }
-        return fetchFromKapook(day, month, yearCE)
-    }
+    /** First prize (6 digits) from the fast portals, or null if none has it yet.
+     *
+     *  v1.3.9: all three portals are RACED in parallel (first valid result
+     *  wins) instead of sequentially, so one slow or hanging portal can't
+     *  eat the whole poll cycle - which matters on a slow mobile link where
+     *  each fetch can burn its full 10 s timeouts. */
+    private suspend fun fetchFastFirstPrize(day: String, month: String, yearCE: String): String? =
+        coroutineScope {
+            val jobs = listOf(
+                async { fetchFromSanook(day, month, yearCE) },
+                async { fetchFromKapook(day, month, yearCE) },
+                async { fetchFromThairath(day, month, yearCE) }
+            )
+            try {
+                val pending = jobs.toMutableList()
+                while (pending.isNotEmpty()) {
+                    val done = pending.filter { it.isCompleted }
+                    if (done.isEmpty()) {
+                        delay(200)
+                        continue
+                    }
+                    for (d in done) {
+                        pending.remove(d)
+                        val v = try { d.await() } catch (e: Exception) { null }
+                        if (v != null) {
+                            pending.forEach { it.cancel() }
+                            return@coroutineScope v
+                        }
+                    }
+                }
+                null
+            } finally {
+                jobs.forEach { it.cancel() }
+            }
+        }
 
     private fun fetchFromSanook(day: String, month: String, yearCE: String): String? {
         val beYear = (yearCE.toIntOrNull() ?: return null) + 543
@@ -321,6 +359,48 @@ object GloRepository {
         if (!html.contains(expected)) return null
         return Regex("""<h4>รางวัลที่ 1</h4>\s*<strong>(\d{6})</strong>""")
             .find(html)?.groupValues?.get(1)
+    }
+
+    /**
+     * Thairath (v1.3.9): https://www.thairath.co.th/lottery always shows the
+     * LATEST draw, so it is date-validated like Kapook. The first prize
+     * renders as comma-separated digits ("4, 2, 3, 2, 2, 4") right after the
+     * "รางวัลละ 6,000,000 บาท" label, which is unique to the first prize
+     * (neighbouring prizes are 100,000) - that anchors the parse so a
+     * "รางวัลข้างเคียงรางวัลที่ 1" section can never be mistaken for it.
+     * Verified live 2026-11-01 (first prize 423224).
+     */
+    private fun fetchFromThairath(day: String, month: String, yearCE: String): String? {
+        val beYear = (yearCE.toIntOrNull() ?: return null) + 543
+        val monthIdx = (month.toIntOrNull() ?: return null) - 1
+        if (monthIdx !in THAI_MONTHS.indices) return null
+        val html = httpGetText("https://www.thairath.co.th/lottery") ?: return null
+        val expectedDate = "งวดประจำวันที่ ${day.trimStart('0')} ${THAI_MONTHS[monthIdx]} $beYear"
+        if (!html.contains(expectedDate)) return null
+        // Strip tags first: digits may sit in separate spans in the raw HTML.
+        val text = html.replace(Regex("<[^>]*>"), " ")
+        var searchFrom = 0
+        while (true) {
+            val labelIdx = text.indexOf("รางวัลที่ 1", searchFrom)
+            if (labelIdx < 0) return null
+            val window = text.substring(labelIdx, minOf(text.length, labelIdx + 600))
+            val prizeIdx = window.indexOf("6,000,000")
+            if (prizeIdx >= 0) {
+                val slice = window.substring(prizeIdx, minOf(window.length, prizeIdx + 300))
+                // "4, 2, 3, 2, 2, 4" (also tolerates "4 2 3 2 2 4" / "423224")
+                Regex("""(\d(?:\s*,\s*\d){5})""").find(slice)?.let {
+                    val digits = it.groupValues[1].filter { c -> c.isDigit() }
+                    if (digits.length == 6) return digits
+                }
+                Regex("""(\d(?:\s+\d){5})""").find(slice)?.let {
+                    val digits = it.groupValues[1].filter { c -> c.isDigit() }
+                    if (digits.length == 6) return digits
+                }
+                Regex("""\d{6}""").find(slice)?.let { return it.value }
+                return null // anchored on the real first prize but no digits: retry next poll
+            }
+            searchFrom = labelIdx + 1
+        }
     }
 
     /**

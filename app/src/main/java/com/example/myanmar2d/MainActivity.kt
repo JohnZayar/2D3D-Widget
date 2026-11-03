@@ -521,13 +521,17 @@ private const val CAPTURE_GRACE_SECONDS = 1800
 private fun secondsSinceMidnight(h: Int, m: Int, s: Int) = h * 3600 + m * 60 + s
 
 /**
- * The big number's blink, MEASURED frame-by-frame from Po's kalock screen
- * recording (2026-10-21, 10 fps green-pixel analysis of the big-number
+ * The live number block's blink, MEASURED frame-by-frame from Po's kalock
+ * screen recording (2026-10-21, 10 fps green-pixel analysis of the big-number
  * region): a 3.0-second cycle - fully ON for ~2.5 s, fully GONE for
  * ~0.5 s - with INSTANT transitions (adjacent frames flip 1 -> 0 -> 1,
  * no fade at all). The 1 ms ramps below render as hard cuts at any
  * real frame rate. This replaces the v1.3.5-era 6.7 s fade keyframes,
  * whose slow breathing is what Po called "like a heartbeat".
+ *
+ * v1.3.9: the alpha is hoisted to ONE shared value in HomeScreen and applied
+ * to the big number AND the live SET/Value row together, so the whole block
+ * blinks as a single unit (Po's pre-authorized group-blink scope).
  */
 @Composable
 private fun rememberPulseAlpha(): Float {
@@ -603,6 +607,11 @@ private fun HomeScreen(
     var slot1400 by remember { mutableStateOf<CapturedSlot?>(null) }
     var lastResetDate by remember { mutableStateOf("") }
     var lastError by remember { mutableStateOf<String?>(null) }
+
+    // v1.3.9 group blink: ONE shared pulse for the whole live number block
+    // (big number + SET row + Value row) so they blink as a single unit.
+    // A single rememberInfiniteTransition keeps them perfectly in sync.
+    val pulseAlpha = rememberPulseAlpha()
 
 
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
@@ -817,7 +826,7 @@ private fun HomeScreen(
                         fontSize = 110.sp,
                         fontWeight = FontWeight.Bold,
                         color = GoldGreen,
-                        modifier = Modifier.alpha(rememberPulseAlpha())
+                        modifier = Modifier.alpha(pulseAlpha)
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
@@ -850,7 +859,8 @@ private fun HomeScreen(
             slot = slot1,
             live = livePreviewShared,
             liveWindowActive = nowSecondsForPhase >= secondsSinceMidnight(MORNING_START_H, MORNING_START_M, MORNING_START_S) &&
-                nowSecondsForPhase < secondsSinceMidnight(SLOT_1_H, SLOT_1_M, SLOT_1_S)
+                nowSecondsForPhase < secondsSinceMidnight(SLOT_1_H, SLOT_1_M, SLOT_1_S),
+            pulseAlpha = pulseAlpha
         )
         Spacer(Modifier.height(16.dp))
         SlotCard(
@@ -858,7 +868,8 @@ private fun HomeScreen(
             slot = slot2,
             live = livePreviewShared,
             liveWindowActive = nowSecondsForPhase >= secondsSinceMidnight(REOPEN_H, REOPEN_M, REOPEN_S) &&
-                nowSecondsForPhase < secondsSinceMidnight(SLOT_2_H, SLOT_2_M, SLOT_2_S)
+                nowSecondsForPhase < secondsSinceMidnight(SLOT_2_H, SLOT_2_M, SLOT_2_S),
+            pulseAlpha = pulseAlpha
         )
         Spacer(Modifier.height(16.dp))
         SlotCard(
@@ -892,7 +903,8 @@ private fun SlotCard(
     slot: CapturedSlot?,
     live: LivePreview?,
     liveWindowActive: Boolean,
-    compact: Boolean = false
+    compact: Boolean = false,
+    pulseAlpha: Float = 1f
 ) {
     Surface(shape = RoundedCornerShape(20.dp), color = Color.Transparent, shadowElevation = 6.dp, modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -914,8 +926,10 @@ private fun SlotCard(
                 )
             } else {
                 val useLive = liveWindowActive && slot == null
+                // v1.3.9 group blink: the live SET/Value/2D row shares the
+                // headline's pulse so the whole number block blinks as one unit.
                 val rowModifier = if (useLive) {
-                    Modifier.fillMaxWidth()
+                    Modifier.fillMaxWidth().alpha(pulseAlpha)
                 } else {
                     Modifier.fillMaxWidth()
                 }

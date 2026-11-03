@@ -98,8 +98,8 @@ class TwoDForegroundService : Service() {
      * 3D (Thai GLO) draw-day polling, so the 3D number lands on its own —
      * no need for anyone to open the app or sit on the 3D tab. The main
      * loop ticks every 20s; on draw days (1st/16th) from 14:30 local this
-     * checks the official GLO API about once a minute until this period's
-     * result is frozen, then stops by itself. (Before this, nothing polled
+     * races the fast portals (Sanook, Kapook, Thairath) about every 30
+     * seconds until this period's result is frozen, then stops by itself. (Before this, nothing polled
      * GLO in the background at all: the number only updated while the app
      * was open — the 15-minute in-app loop — which is why it could sit
      * unposted until ~4 PM even though the result was out at ~3:17.)
@@ -316,8 +316,10 @@ class TwoDForegroundService : Service() {
         const val OPEN_CAPTURE_WINDOW_SECONDS = 600
         const val CLOSE_CAPTURE_WINDOW_SECONDS = 1800
 
-        // 3D draw-day polling cadence (see maybePollGlo).
-        const val GLO_POLL_INTERVAL_MS = 60_000L
+        // 3D draw-day polling cadence (see maybePollGlo): v1.3.9 polls every
+        // 30 s so the number lands within ~a minute of the fastest portal
+        // publishing it (was 60 s; the 2026-11-01 draw showed ~5 min late).
+        const val GLO_POLL_INTERVAL_MS = 30_000L
 
         private const val PREFS_NAME = "myanmar2d_settings"
         private const val KEY_ENABLED = "live_notification_enabled"
