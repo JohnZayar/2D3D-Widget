@@ -32,11 +32,11 @@ class BootAndUpdateReceiver : BroadcastReceiver() {
                 // broadcasts are exempt from background FGS-start limits;
                 // the try/catch keeps any OEM refusal harmless because the
                 // alarms above still cover the captures.)
-                if (TwoDForegroundService.isEnabledPref(context.applicationContext)) {
-                    try {
-                        TwoDForegroundService.start(context.applicationContext)
-                    } catch (ignored: Exception) {
-                    }
+                // v1.4.3: no enabled-pref any more (the notification toggle
+                // is gone) — the service always restarts.
+                try {
+                    TwoDForegroundService.start(context.applicationContext)
+                } catch (ignored: Exception) {
                 }
             }
         }

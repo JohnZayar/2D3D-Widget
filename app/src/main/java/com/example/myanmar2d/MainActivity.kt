@@ -1,9 +1,7 @@
 package com.example.myanmar2d
 
-import android.Manifest
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
@@ -73,11 +71,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AlarmScheduler.scheduleAll(this)
-        // Notification permission (if needed) would already have been granted
-        // when the user first turned this on, so it's safe to just restart it.
-        if (TwoDForegroundService.isEnabledPref(this)) {
-            TwoDForegroundService.start(this)
-        }
+        // v1.4.3: the status-bar Live notification is gone (Po), but this
+        // service is still the always-on background capture engine, so it
+        // always restarts here (no toggle any more).
+        TwoDForegroundService.start(this)
         if (OverlayTickerService.isEnabledPref(this) && Settings.canDrawOverlays(this)) {
             OverlayTickerService.start(this)
         }
@@ -100,30 +97,9 @@ private fun AppRoot() {
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    // Status bar ထဲ Live 2D notification ကို ပြ/မပြ toggle
-    var notificationEnabled by remember { mutableStateOf(TwoDForegroundService.isEnabledPref(context)) }
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            TwoDForegroundService.start(context)
-            notificationEnabled = true
-        }
-    }
-    val onToggleNotification: (Boolean) -> Unit = { wantEnabled ->
-        if (wantEnabled) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            } else {
-                TwoDForegroundService.start(context)
-                notificationEnabled = true
-            }
-        } else {
-            TwoDForegroundService.stop(context)
-            notificationEnabled = false
-        }
-    }
-
+    // v1.4.3: the "Status bar Live (notification)" toggle is gone (Po) —
+    // the service below still runs as the background capture engine, but
+    // it no longer shows the Live 2D number in the status bar.
     // Screen ထိပ်ဆုံးက Live Bar (overlay) ကို ပြ/မပြ toggle
     var overlayBarEnabled by remember { mutableStateOf(OverlayTickerService.isEnabledPref(context)) }
     val overlayPermissionLauncher = rememberLauncherForActivityResult(
@@ -210,8 +186,6 @@ private fun AppRoot() {
                 TopBar(
                     current = tab,
                     onTabSelected = { tab = it },
-                    notificationEnabled = notificationEnabled,
-                    onToggleNotification = onToggleNotification,
                     overlayBarEnabled = overlayBarEnabled,
                     onToggleOverlayBar = onToggleOverlayBar
                 )
@@ -436,8 +410,6 @@ private fun TabPill(label: String, selected: Boolean, onClick: () -> Unit) {
 private fun TopBar(
     current: Tab,
     onTabSelected: (Tab) -> Unit,
-    notificationEnabled: Boolean,
-    onToggleNotification: (Boolean) -> Unit,
     overlayBarEnabled: Boolean,
     onToggleOverlayBar: (Boolean) -> Unit
 ) {
@@ -463,13 +435,6 @@ private fun TopBar(
                         Text("\u2699", fontSize = 20.sp) // ⚙ gear
                     }
                     DropdownMenu(expanded = showLiveSettings, onDismissRequest = { showLiveSettings = false }) {
-                        DropdownMenuItem(
-                            text = { Text("Status bar Live (notification)", fontSize = 13.sp) },
-                            onClick = { onToggleNotification(!notificationEnabled) },
-                            trailingIcon = {
-                                Switch(checked = notificationEnabled, onCheckedChange = onToggleNotification)
-                            }
-                        )
                         DropdownMenuItem(
                             text = { Text("Screen ထိပ် Live Bar (overlay)", fontSize = 13.sp) },
                             onClick = { onToggleOverlayBar(!overlayBarEnabled) },
@@ -744,14 +709,15 @@ private fun HomeScreen(
             nowCalForPhase.get(Calendar.MINUTE),
             nowCalForPhase.get(Calendar.SECOND)
         )
+        // v1.4.3: headline is thick + big (150sp Black) like kalock — Po, 2026-11-30.
         val phase = currentHeadlinePhase(nowSecondsForPhase, slot1, slot2)
 
         when (phase) {
             HeadlinePhase.IDLE_BEFORE_START -> {
                 Text(
                     text = "--",
-                    fontSize = 110.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 150.sp,
+                    fontWeight = FontWeight.Black,
                     color = Color.LightGray
                 )
                 Spacer(Modifier.height(8.dp))
@@ -764,8 +730,8 @@ private fun HomeScreen(
             HeadlinePhase.FROZEN_MORNING -> {
                 Text(
                     text = slot1!!.twoD,
-                    fontSize = 110.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 150.sp,
+                    fontWeight = FontWeight.Black,
                     color = GoldGreen
                 )
                 Spacer(Modifier.height(8.dp))
@@ -788,8 +754,8 @@ private fun HomeScreen(
             HeadlinePhase.FROZEN_EVENING -> {
                 Text(
                     text = slot2!!.twoD,
-                    fontSize = 110.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 150.sp,
+                    fontWeight = FontWeight.Black,
                     color = GoldGreen
                 )
                 Spacer(Modifier.height(8.dp))
@@ -802,8 +768,8 @@ private fun HomeScreen(
             HeadlinePhase.PENDING_MORNING -> {
                 Text(
                     text = "--",
-                    fontSize = 110.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 150.sp,
+                    fontWeight = FontWeight.Black,
                     color = Color.LightGray
                 )
                 Spacer(Modifier.height(8.dp))
@@ -822,8 +788,8 @@ private fun HomeScreen(
             HeadlinePhase.PENDING_EVENING -> {
                 Text(
                     text = "--",
-                    fontSize = 110.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = 150.sp,
+                    fontWeight = FontWeight.Black,
                     color = Color.LightGray
                 )
                 Spacer(Modifier.height(8.dp))
@@ -837,8 +803,8 @@ private fun HomeScreen(
                 if (livePreviewShared != null) {
                     Text(
                         text = livePreviewShared.twoD,
-                        fontSize = 110.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = 150.sp,
+                        fontWeight = FontWeight.Black,
                         color = GoldGreen,
                         modifier = Modifier.alpha(pulseAlpha)
                     )
