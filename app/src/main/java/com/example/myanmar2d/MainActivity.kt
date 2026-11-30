@@ -522,8 +522,8 @@ private fun secondsSinceMidnight(h: Int, m: Int, s: Int) = h * 3600 + m * 60 + s
 
 /**
  * The live number block's blink: a 3.0-second cycle — fully ON for ~2.5 s,
- * DIMMED (never gone) for ~0.5 s — with INSTANT transitions, so the whole
- * live number block (big number + SET/Value row) pulses as a single unit.
+ * GONE for ~0.5 s — with INSTANT transitions, so the whole live number
+ * block (big number + SET/Value row) pulses as a single unit.
  * The alpha is hoisted to ONE shared value in HomeScreen and applied to the
  * big number AND the live SET/Value row together (Po's group-blink scope).
  *
@@ -537,6 +537,19 @@ private fun secondsSinceMidnight(h: Int, m: Int, s: Int) = h * 3600 + m * 60 + s
  * his phone. Dim floor is 0.35 (Po's corrected spec: a DIM, never fully
  * gone). This replaces the v1.3.5-era 6.7 s fade keyframes, whose slow
  * breathing is what Po called "like a heartbeat".
+ *
+ * v1.4.1: kalock-exact — the number VANISHES (alpha 0f) for 0.5 s every
+ * 3.0 s, full for 2.5 s in between. Po chose this explicitly on Nov 30
+ * 14:08 ("kalock လို လုံးဝ ပျောက်သွားအောင် လုပ်"), overriding his Nov 29
+ * rule "a DIM, never fully vanishes". Evidence: his two kalock screenshots
+ * 4 s apart (14:06:51 headline "67" full green; 14:06:55 headline + live
+ * SET/Value completely gone, blank white; frozen 12:01 card stays) and the
+ * 4 fps pixel measurement of kalock v1.6.8 (dim depth ~0, 0.5 s, exact
+ * 3.0 s cycle). Our v1.4.0 dim (0.5 s at 0.35 floor) measured exactly
+ * on-schedule too (dims at 1.75/4.75/7.75/10.75/13.75/16.75 s), yet Po
+ * reads it as a brief flash ("ခဏပဲ ဖလပ်ဆို မှိန်တာ", Po Nov 30 14:04):
+ * a dip to pale green is too shallow to register as a deliberate pulse.
+ * So the floor goes to 0 — same 3 s cycle, same hard cuts, same timer.
  */
 @Composable
 private fun rememberPulseAlpha(): Float {
@@ -545,7 +558,7 @@ private fun rememberPulseAlpha(): Float {
         while (true) {
             alpha = 1f
             delay(2500)
-            alpha = 0.35f
+            alpha = 0f
             delay(500)
         }
     }
