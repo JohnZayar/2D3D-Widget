@@ -53,6 +53,12 @@ object GloRepository {
     private const val ENDPOINT = "https://www.glo.or.th/api/checking/getLotteryResult"
     private val keyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
+    // v1.4.2 backfill: a fresh install's history holds at most one entry
+    // (the current period). Fill up to this many entries by fetching past
+    // draw periods from the GLO endpoint.
+    private const val BACKFILL_TARGET_ENTRIES = 6
+    private const val BACKFILL_PREVIOUS_PERIODS = 5
+
     sealed class FetchResult {
         data class Success(val data: GloDrawResult, val debugRaw: String? = null) : FetchResult()
         data class Failure(val reason: String, val debugRaw: String? = null) : FetchResult()
@@ -188,6 +194,8 @@ object GloRepository {
 
         val cached = readCached(context)
         if (cached != null && cached.drawDateKey == periodKey && cached.last2 != null) {
+            // Current period already frozen — still fill the history behind it.
+            backfillHistoryIfNeeded(context)
             return@withContext FetchResult.Success(cached)
         }
 
@@ -211,10 +219,34 @@ object GloRepository {
                     last2 = null
                 )
                 saveCache(context, fresh)
+                backfillHistoryIfNeeded(context)
                 return@withContext FetchResult.Success(fresh)
             }
         }
 
+        when (val glo = fetchGloPostForPeriod(day, month, year, periodKey)) {
+            is FetchResult.Success -> {
+                saveCache(context, glo.data)
+                backfillHistoryIfNeeded(context)
+                FetchResult.Success(glo.data, debugRaw = glo.debugRaw)
+            }
+            is FetchResult.Failure -> {
+                cached?.let { FetchResult.Success(it, debugRaw = glo.debugRaw) } ?: glo
+            }
+        }
+    }
+
+    /**
+     * One GLO POST for one explicit draw period (day/month/year, CE year).
+     * Used by fetchAndFreeze for the current period and by the v1.4.2
+     * history backfill for past periods — the GLO endpoint accepts any
+     * past date, while the fast portals only ever show the latest draw.
+     * Returns Success with the parsed result, or Failure (with the raw
+     * response for Logcat) when the endpoint has no result for that period
+     * yet or the call fails. Never touches the cache — the caller decides
+     * whether to saveCache / appendToHistory.
+     */
+    private fun fetchGloPostForPeriod(day: String, month: String, year: String, periodKey: String): FetchResult {
         try {
             val conn = (URL(ENDPOINT).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -235,16 +267,14 @@ object GloRepository {
             Log.d(TAG, "period=$periodKey httpCode=$code rawResponse=$raw")
 
             if (code !in 200..299) {
-                return@withContext cached?.let { FetchResult.Success(it, debugRaw = raw) }
-                    ?: FetchResult.Failure("HTTP $code", debugRaw = raw)
+                return FetchResult.Failure("HTTP $code", debugRaw = raw)
             }
 
             val root = JSONObject(raw)
             val first = extractPrizeNumber(root, "first")
             if (first == null) {
                 Log.d(TAG, "Could not find 'first' field - draw for $periodKey may not be announced yet, or the field name differs from what's expected. Check the rawResponse line above.")
-                return@withContext cached?.let { FetchResult.Success(it, debugRaw = raw) }
-                    ?: FetchResult.Failure("First-prize field not found", debugRaw = raw)
+                return FetchResult.Failure("First-prize field not found", debugRaw = raw)
             }
 
             val last2 = extractPrizeNumber(root, "last2")
@@ -255,19 +285,67 @@ object GloRepository {
                     ?: root.optString("date").takeIf { it.isNotBlank() }
                     ?: "$day/$month/$year"
 
-            val fresh = GloDrawResult(
-                drawDateKey = periodKey,
-                displayDate = displayDate,
-                firstPrize = first,
-                last3 = first.takeLast(3),
-                last2 = last2
+            return FetchResult.Success(
+                GloDrawResult(
+                    drawDateKey = periodKey,
+                    displayDate = displayDate,
+                    firstPrize = first,
+                    last3 = first.takeLast(3),
+                    last2 = last2
+                ),
+                debugRaw = raw
             )
-            saveCache(context, fresh)
-            FetchResult.Success(fresh, debugRaw = raw)
         } catch (e: Exception) {
             Log.d(TAG, "Exception fetching GLO result: ${e.message}")
-            cached?.let { FetchResult.Success(it) }
-                ?: FetchResult.Failure(e.message ?: "Unknown error")
+            return FetchResult.Failure(e.message ?: "Unknown error")
+        }
+    }
+
+    /** One draw period back from [cal] (1st/16th): 16th -> 1st same month, 1st -> 16th previous month. */
+    private fun previousPeriodCalendar(cal: Calendar): Calendar {
+        val prev = cal.clone() as Calendar
+        if (prev.get(Calendar.DAY_OF_MONTH) == 16) {
+            prev.set(Calendar.DAY_OF_MONTH, 1)
+        } else {
+            prev.add(Calendar.MONTH, -1)
+            prev.set(Calendar.DAY_OF_MONTH, 16)
+        }
+        prev.set(Calendar.HOUR_OF_DAY, 0)
+        prev.set(Calendar.MINUTE, 0)
+        prev.set(Calendar.SECOND, 0)
+        prev.set(Calendar.MILLISECOND, 0)
+        return prev
+    }
+
+    /**
+     * v1.4.2: backfill the 3D history after a fresh install.
+     *
+     * fetchAndFreeze only ever fetches the CURRENT period, so a fresh
+     * install's history holds at most one entry (Nov 30: only 2026-11-16
+     * 654, while kalock lists back to 2026-09-01). When the history holds
+     * fewer than BACKFILL_TARGET_ENTRIES entries, walk the previous draw
+     * periods and fetch each explicitly via the GLO POST endpoint (it
+     * accepts any past date; the fast portals only show the latest draw).
+     * Entries are appended only — appendToHistory already drops any
+     * same-date duplicate, and the current-period cache keys are never
+     * touched (no saveCache here). No-ops once the history is full, so
+     * calling it on every fetchAndFreeze poll is safe.
+     */
+    private suspend fun backfillHistoryIfNeeded(context: Context) = withContext(Dispatchers.IO) {
+        if (getHistory(context).size >= BACKFILL_TARGET_ENTRIES) return@withContext
+        var cal = currentPeriodCalendar()
+        repeat(BACKFILL_PREVIOUS_PERIODS) {
+            cal = previousPeriodCalendar(cal)
+            val periodKey = keyFmt.format(cal.time)
+            if (getHistory(context).any { it.drawDateKey == periodKey }) return@repeat
+            val day = "%02d".format(cal.get(Calendar.DAY_OF_MONTH))
+            val month = "%02d".format(cal.get(Calendar.MONTH) + 1)
+            val year = "%04d".format(cal.get(Calendar.YEAR))
+            when (val r = fetchGloPostForPeriod(day, month, year, periodKey)) {
+                is FetchResult.Success -> appendToHistory(context, r.data)
+                is FetchResult.Failure -> { /* leave this period missing; next poll retries */ }
+            }
+            if (getHistory(context).size >= BACKFILL_TARGET_ENTRIES) return@withContext
         }
     }
 

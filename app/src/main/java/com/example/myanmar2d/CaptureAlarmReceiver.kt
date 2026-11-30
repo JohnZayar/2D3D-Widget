@@ -24,10 +24,19 @@ class CaptureAlarmReceiver : BroadcastReceiver() {
                 val today = dateFmt.format(NetworkTime.now().time)
 
                 if (HistoryStore.getSlot(appContext, today, slotKey) == null) {
-                    when (val result = SettradeRepository.fetchLiveSetIndex()) {
+                    // v1.4.2: opening slots (09:30 / 14:00) use the
+                    // fresh-stamped fetch only — a stale / transitional
+                    // print must retry, never record. Closing slots keep
+                    // the normal fetch (availability over freshness).
+                    val isOpenSlot = slotKey == HistoryStore.SLOT_0930 ||
+                        slotKey == HistoryStore.SLOT_1400
+                    val fetchResult = if (isOpenSlot) {
+                        SettradeRepository.fetchLiveSetIndexFresh()
+                    } else {
+                        SettradeRepository.fetchLiveSetIndex()
+                    }
+                    when (val result = fetchResult) {
                         is SettradeRepository.FetchResult.Success -> {
-                            val isOpenSlot = slotKey == HistoryStore.SLOT_0930 ||
-                                slotKey == HistoryStore.SLOT_1400
                             // Opening slots: the page still shows the previous
                             // session's frozen finals for a while after the open
                             // (that lag is why 9:30 / 2:00 were "never correct").

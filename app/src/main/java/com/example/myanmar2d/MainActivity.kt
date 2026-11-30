@@ -666,7 +666,9 @@ private fun HomeScreen(
             )
 
             if (slot0930 == null && nowSeconds in slot0930Target..(slot0930Target + CAPTURE_GRACE_SECONDS)) {
-                when (val result = SettradeRepository.fetchLiveSetIndex()) {
+                // v1.4.2: opening slot — fresh-stamped fetch only, so a
+                // transitional / stale print can never be frozen in.
+                when (val result = SettradeRepository.fetchLiveSetIndexFresh()) {
                     is SettradeRepository.FetchResult.Success -> {
                         // ဖွင့်ချိန် slot: source page က အရင် session ရဲ့ ပိတ်တန်ဖိုး
                         // အဟောင်းတွေကိုပဲ ပြနေသေးရင် မဖမ်းဘူး — တန်ဖိုးပြောင်းသွားမှ
@@ -683,7 +685,9 @@ private fun HomeScreen(
                 }
             }
             if (slot1400 == null && nowSeconds in slot1400Target..(slot1400Target + CAPTURE_GRACE_SECONDS)) {
-                when (val result = SettradeRepository.fetchLiveSetIndex()) {
+                // v1.4.2: opening slot — fresh-stamped fetch only, so a
+                // transitional / stale print can never be frozen in.
+                when (val result = SettradeRepository.fetchLiveSetIndexFresh()) {
                     is SettradeRepository.FetchResult.Success -> {
                         // အပေါ်က 9:30 slot နည်းတူပဲ — နေ့လယ် session အသစ်စမှ ဖမ်းမယ်
                         val baseline = HistoryStore.previousSessionFinal(context, today, HistoryStore.SLOT_1400)

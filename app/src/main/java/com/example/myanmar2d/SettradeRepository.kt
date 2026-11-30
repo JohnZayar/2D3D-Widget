@@ -86,6 +86,35 @@ object SettradeRepository {
         firstFailure ?: FetchResult.Failure("All sources failed")
     }
 
+    /**
+     * v1.4.2: opening-slot capture fetch — FRESH-STAMPED ONLY.
+     *
+     * Nov 30 the 14:00 slot captured 98 while kalock's Internet showed 78:
+     * the capture accepted the FIRST fetch completing inside the 30-minute
+     * grace window, and after a reinstall the stale-guard baseline (the
+     * previous session's finals) was missing, so a transitional / stale
+     * cached print got frozen in. The settrade path and the proxy fallbacks
+     * carry no freshness signal at all, so for opening slots (09:30 /
+     * 14:00) only the set.or.th direct print counts — and only when its
+     * own "Last Update" stamp is within ~2 min of network time
+     * (isFreshPrint). Anything else is a Failure, so the caller retries
+     * inside the grace window (foreground loop every ~1 s; alarm receiver
+     * 8 x 45 s) instead of recording. Closing slots (12:01 / 16:30) and
+     * the live loop keep using fetchLiveSetIndex() — they need
+     * availability, not this gate.
+     */
+    suspend fun fetchLiveSetIndexFresh(): FetchResult = withContext(Dispatchers.IO) {
+        val bust = System.currentTimeMillis()
+        val orth = fetchSetOrThDirect("$SET_OR_TH_URL?_cb=$bust")
+        if (orth == null) {
+            return@withContext FetchResult.Failure("set.or.th direct fetch failed")
+        }
+        if (!orth.fresh) {
+            return@withContext FetchResult.Failure("Stale set.or.th print (Last Update older than 2 min)")
+        }
+        FetchResult.Success(orth.data)
+    }
+
     private data class StampedResult(val data: LiveMarketData, val fresh: Boolean)
 
     /**
