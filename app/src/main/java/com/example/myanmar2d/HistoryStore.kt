@@ -27,6 +27,17 @@ object HistoryStore {
     }
 
     /**
+     * v1.4.4: server-slot sync — the server is authoritative, so its slot
+     * always overwrites whatever is stored locally (thin wrapper over
+     * [recordSlot], which already overwrites unconditionally). Used by the
+     * HomeScreen server sync so ResultsList2D (which reads this store)
+     * agrees with the server's set/value.
+     */
+    fun recordSlotForce(context: Context, date: String, slotKey: String, set: Double, value: Double, capturedAt: String) {
+        recordSlot(context, date, slotKey, set, value, capturedAt)
+    }
+
+    /**
      * Writes only if nothing is recorded yet for this slot/date. The
      * background alarm (CaptureAlarmReceiver) and the in-app foreground
      * loop can both try to capture around the same real-world moment;

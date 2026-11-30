@@ -142,8 +142,7 @@ object GloRepository {
         }
     }
 
-    private fun appendToHistory(context: Context, data: GloDrawResult) {
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private fun appendToHistory(context: Context, data: GloDrawResult) {        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existing = try {
             JSONArray(prefs.getString(KEY_HISTORY, null) ?: "[]")
         } catch (e: Exception) {
@@ -167,6 +166,62 @@ object GloRepository {
         val out = JSONArray()
         capped.forEach { out.put(it) }
         prefs.edit().putString(KEY_HISTORY, out.toString()).apply()
+    }
+
+    /**
+     * v1.4.4: merge a server-side 3D history (newest first) into the local
+     * history_json — same JSONArray pattern as [appendToHistory], server
+     * wins on same-date duplicates, newest-first, capped at 60.
+     *
+     * The cached current-period keys are NOT touched, with ONE exception:
+     * the draw-day "Confirmed" banner reads [readCached], not the history
+     * — so when the server's newest entry IS today's draw, freeze it as
+     * the cached result too (keeping any last-2 already cached for that
+     * same date), otherwise the banner keeps spinning while the history
+     * already shows the result.
+     */
+    fun syncHistoryFromServer(context: Context, entries: List<HistoryEntry>) {
+        if (entries.isEmpty()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = try {
+            JSONArray(prefs.getString(KEY_HISTORY, null) ?: "[]")
+        } catch (e: Exception) {
+            JSONArray()
+        }
+
+        val byDate = LinkedHashMap<String, JSONObject>()
+        for (i in 0 until existing.length()) {
+            val o = existing.optJSONObject(i) ?: continue
+            val d = o.optString("date")
+            if (d.isNotBlank()) byDate[d] = o
+        }
+        for (entry in entries) {
+            byDate[entry.drawDateKey] = JSONObject().apply {
+                put("date", entry.drawDateKey)
+                put("firstPrize", entry.firstPrize)
+            }
+        }
+
+        val capped = byDate.values
+            .sortedByDescending { it.optString("date") }
+            .take(60)
+
+        val out = JSONArray()
+        capped.forEach { out.put(it) }
+
+        val edit = prefs.edit().putString(KEY_HISTORY, out.toString())
+
+        val todayKey = keyFmt.format(Calendar.getInstance().time)
+        val newest = entries.maxByOrNull { it.drawDateKey }
+        if (newest != null && newest.drawDateKey == todayKey) {
+            val prevLast2 = prefs.getString(KEY_LAST2, null)
+                ?.takeIf { prefs.getString(KEY_DATE, null) == todayKey }
+            edit.putString(KEY_DATE, newest.drawDateKey)
+                .putString(KEY_FIRST, newest.firstPrize)
+                .putString(KEY_LAST2, prevLast2)
+                .putString(KEY_DISPLAY_DATE, newest.drawDateKey)
+        }
+        edit.apply()
     }
 
     private fun saveCache(context: Context, data: GloDrawResult) {

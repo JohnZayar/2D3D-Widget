@@ -1,0 +1,127 @@
+package com.example.myanmar2d
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * v1.4.4: reads live numbers, slot captures and 3D history from Po's own
+ * server (2dapi.23ledger.com) instead of scraping the Thai sites from the
+ * phone. The server fetches + stores on schedule; the app only reads when
+ * it is open — so nothing is missed and no background service or
+ * notification is needed any more.
+ *
+ * Every call returns null on ANY failure (server down, DNS missing, bad
+ * HTTP code, unparseable body, null set/value) — callers always fall back
+ * to the local fetch paths (SettradeRepository / GloRepository). Short
+ * timeouts (connect 4 s, read 6 s) so a dead server falls back fast and
+ * never stalls the live loop.
+ *
+ * Contract (fixed):
+ *   GET /api/live  -> {"set": 1467.12, "value": 54916.64,
+ *                      "updatedAt": "2026-11-30 14:19:30", "date": "2026-11-30"}
+ *                      set/value may be null until the server's first fetch.
+ *   GET /api/slots?date=YYYY-MM-DD -> {"date": ..., "slots": {
+ *                      "0930": {"set":..,"value":..,"2d":"26","capturedAt":"09:30:41"} | null,
+ *                      "1201": ... | null, "1400": ... | null, "1630": ... | null}}
+ *   GET /api/3d    -> {"history": [{"date": "2026-11-16",
+ *                      "firstPrize": "645654", "last3": "654"}]} (newest first)
+ *   GET /api/health -> {"ok": true}
+ * No API key.
+ */
+object ServerApi {
+
+    private const val BASE_URL = "https://2dapi.23ledger.com"
+    private const val CONNECT_TIMEOUT_MS = 4_000
+    private const val READ_TIMEOUT_MS = 6_000
+
+    data class ServerLive(val set: Double, val value: Double, val date: String, val time: String)
+
+    data class ServerSlot(val set: Double, val value: Double, val twoD: String?, val capturedAt: String)
+
+    /** GET /api/live — null when the server has no numbers yet or any step fails. */
+    suspend fun fetchLive(): ServerLive? = withContext(Dispatchers.IO) {
+        try {
+            val root = getJson("/api/live") ?: return@withContext null
+            if (root.isNull("set") || root.isNull("value")) return@withContext null
+            val set = root.optDouble("set", Double.NaN)
+            val value = root.optDouble("value", Double.NaN)
+            if (set.isNaN() || value.isNaN()) return@withContext null
+            // "yyyy-MM-dd HH:mm:ss" -> date + time (server clock, Myanmar time).
+            val updatedAt = root.optString("updatedAt").takeIf { it.isNotBlank() }
+                ?: return@withContext null
+            val parts = updatedAt.split(" ")
+            if (parts.size != 2) return@withContext null
+            ServerLive(set, value, parts[0], parts[1])
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** GET /api/slots?date=YYYY-MM-DD — only the non-null slots, keyed 0930/1201/1400/1630. */
+    suspend fun fetchSlots(date: String): Map<String, ServerSlot>? = withContext(Dispatchers.IO) {
+        try {
+            val root = getJson("/api/slots?date=$date") ?: return@withContext null
+            val slotsObj = root.optJSONObject("slots") ?: return@withContext null
+            val out = mutableMapOf<String, ServerSlot>()
+            for (key in listOf("0930", "1201", "1400", "1630")) {
+                val o = slotsObj.optJSONObject(key) ?: continue
+                if (o.isNull("set") || o.isNull("value")) continue
+                val set = o.optDouble("set", Double.NaN)
+                val value = o.optDouble("value", Double.NaN)
+                if (set.isNaN() || value.isNaN()) continue
+                out[key] = ServerSlot(
+                    set = set,
+                    value = value,
+                    twoD = o.optString("2d").takeIf { it.isNotBlank() },
+                    capturedAt = o.optString("capturedAt")
+                )
+            }
+            out
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** GET /api/3d — newest first; null on any failure. */
+    suspend fun fetch3DHistory(): List<GloRepository.HistoryEntry>? = withContext(Dispatchers.IO) {
+        try {
+            val root = getJson("/api/3d") ?: return@withContext null
+            val arr = root.optJSONArray("history") ?: return@withContext null
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val date = o.optString("date").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val first = o.optString("firstPrize").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                GloRepository.HistoryEntry(date, first)
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** One GET that returns the parsed JSON object, or null on non-200 / any failure. */
+    private fun getJson(path: String): JSONObject? {
+        val connection = URL("$BASE_URL$path").openConnection() as HttpURLConnection
+        return try {
+            connection.connectTimeout = CONNECT_TIMEOUT_MS
+            connection.readTimeout = READ_TIMEOUT_MS
+            connection.requestMethod = "GET"
+            connection.instanceFollowRedirects = true
+            connection.setRequestProperty("Accept", "application/json")
+            connection.useCaches = false
+            val code = connection.responseCode
+            // Same as SettradeRepository.fetchHtml: sync the phone clock
+            // from the server's Date header, never the phone clock.
+            NetworkTime.updateFromHeader(connection.getHeaderField("Date"))
+            if (code !in 200..299) return null
+            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            if (body.isBlank()) null else JSONObject(body)
+        } catch (e: Exception) {
+            null
+        } finally {
+            connection.disconnect()
+        }
+    }
+}

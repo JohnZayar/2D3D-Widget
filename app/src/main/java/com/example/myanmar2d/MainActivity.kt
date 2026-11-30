@@ -71,10 +71,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AlarmScheduler.scheduleAll(this)
-        // v1.4.3: the status-bar Live notification is gone (Po), but this
-        // service is still the always-on background capture engine, so it
-        // always restarts here (no toggle any more).
-        TwoDForegroundService.start(this)
+        // v1.4.4: TwoDForegroundService is gone — the server (2dapi.23ledger.com)
+        // captures on schedule, and the app reads from it when opened. No
+        // background service, no notification.
         if (OverlayTickerService.isEnabledPref(this) && Settings.canDrawOverlays(this)) {
             OverlayTickerService.start(this)
         }
@@ -97,9 +96,11 @@ private fun AppRoot() {
     val dateFmt = remember { SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()) }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    // v1.4.3: the "Status bar Live (notification)" toggle is gone (Po) —
-    // the service below still runs as the background capture engine, but
-    // it no longer shows the Live 2D number in the status bar.
+    // v1.4.4: the background capture service is gone — the server
+    // (2dapi.23ledger.com) captures on schedule and the app reads from it
+    // when opened, so there is no status-bar Live notification and no
+    // always-on service any more. Exact alarms stay as the silent local
+    // fallback for 2D slots only.
     // Screen ထိပ်ဆုံးက Live Bar (overlay) ကို ပြ/မပြ toggle
     var overlayBarEnabled by remember { mutableStateOf(OverlayTickerService.isEnabledPref(context)) }
     val overlayPermissionLauncher = rememberLauncherForActivityResult(
@@ -133,6 +134,11 @@ private fun AppRoot() {
     var isRefreshing by remember { mutableStateOf(false) }
 
     suspend fun refreshLiveDataNow() {
+        // v1.4.4: server first (its clock-stamped numbers), local scrape fallback.
+        ServerApi.fetchLive()?.let { server ->
+            livePreview = LivePreview(server.set, server.value, server.date, server.time)
+            return
+        }
         when (val result = SettradeRepository.fetchLiveSetIndex()) {
             is SettradeRepository.FetchResult.Success -> {
                 val now = NetworkTime.now()
@@ -147,6 +153,16 @@ private fun AppRoot() {
 
     LaunchedEffect(Unit) {
         while (true) {
+            // v1.4.4: server first; on success the server's own date/time
+            // stamp is shown and the loop ticks every 5 s (server data
+            // changes slower than the scrape). On null, fall back to the
+            // existing scrape block at the old 2 s cadence.
+            val server = ServerApi.fetchLive()
+            if (server != null) {
+                livePreview = LivePreview(server.set, server.value, server.date, server.time)
+                delay(5000)
+                continue
+            }
             when (val result = SettradeRepository.fetchLiveSetIndex()) {
                 is SettradeRepository.FetchResult.Success -> {
                     val now = NetworkTime.now()
@@ -167,9 +183,27 @@ private fun AppRoot() {
         thaiLottery = GloRepository.readCached(context)
 
         while (true) {
-            when (val result = GloRepository.fetchAndFreeze(context)) {
-                is GloRepository.FetchResult.Success -> thaiLottery = result.data
-                is GloRepository.FetchResult.Failure -> {} // keep showing whatever's cached
+            // v1.4.4: server first — the server's 3D history is the
+            // background source now (the foreground service's draw-day
+            // polling is gone with it). On success, persist it (including
+            // the cached current-period result on draw days, so the
+            // "Confirmed" banner stops spinning) and show the newest entry.
+            val serverHistory = ServerApi.fetch3DHistory()
+            if (!serverHistory.isNullOrEmpty()) {
+                GloRepository.syncHistoryFromServer(context, serverHistory)
+                val newest = serverHistory.first()
+                thaiLottery = GloRepository.GloDrawResult(
+                    drawDateKey = newest.drawDateKey,
+                    displayDate = newest.drawDateKey,
+                    firstPrize = newest.firstPrize,
+                    last3 = newest.last3,
+                    last2 = null
+                )
+            } else {
+                when (val result = GloRepository.fetchAndFreeze(context)) {
+                    is GloRepository.FetchResult.Success -> thaiLottery = result.data
+                    is GloRepository.FetchResult.Failure -> {} // keep showing whatever's cached
+                }
             }
             // Draw-day afternoons, while the result is about to publish:
             // recheck every minute so the 3D number shows as soon as the
@@ -313,6 +347,16 @@ private fun ThaiHistoryScreen() {
 
     LaunchedEffect(Unit) {
         while (true) {
+            // v1.4.4: server first — the server is the background 3D source
+            // now. Persist it (draw-day newest entry also refreshes the
+            // cached result the "Confirmed" banner reads) and show it.
+            val serverHistory = ServerApi.fetch3DHistory()
+            if (!serverHistory.isNullOrEmpty()) {
+                GloRepository.syncHistoryFromServer(context, serverHistory)
+                history = serverHistory
+                cached = GloRepository.readCached(context)
+            }
+
             val now = NetworkTime.now()
             val dayOfMonth = now.get(Calendar.DAY_OF_MONTH)
             val nowSeconds = secondsSinceMidnight(
@@ -453,9 +497,14 @@ private data class CapturedSlot(
     val set: Double,
     val value: Double,
     val date: String,
-    val capturedAt: String
+    val capturedAt: String,
+    // v1.4.4: the server's own "2d" for this slot. When set (server sync),
+    // the server's number is displayed as-is, never recomputed from
+    // set/value (the server's variant — e.g. kalock's Internet number —
+    // can differ from the local formula). Local captures pass null.
+    val twoDOverride: String? = null
 ) {
-    val twoD: String get() = calculate2D(set, value)
+    val twoD: String get() = twoDOverride ?: calculate2D(set, value)
 }
 
 private data class LivePreview(
@@ -605,6 +654,41 @@ private fun HomeScreen(
         }
         HistoryStore.getSlot(context, today, HistoryStore.SLOT_1400)?.let {
             slot1400 = CapturedSlot(it.set, it.value, today, it.capturedAt)
+        }
+    }
+
+    // v1.4.4: server-slot sync — launch + every 30 s. The server captures
+    // on schedule even while the app is closed, so opening the app any time
+    // shows the full day: each returned slot sets the matching state AND is
+    // persisted (recordSlotForce) so ResultsList2D agrees. The server's own
+    // "2d" is passed as twoDOverride and displayed as-is, never recomputed.
+    // The 1 s local capture loop below stays unchanged — it only fires when
+    // a slot state is null, so it stays quiet while the server is up and is
+    // the fallback when the server is down.
+    LaunchedEffect(Unit) {
+        while (true) {
+            try {
+                val today = dateFmt.format(NetworkTime.now().time)
+                ServerApi.fetchSlots(today)?.forEach { (slotKey, serverSlot) ->
+                    HistoryStore.recordSlotForce(
+                        context, today, slotKey,
+                        serverSlot.set, serverSlot.value, serverSlot.capturedAt
+                    )
+                    val slot = CapturedSlot(
+                        serverSlot.set, serverSlot.value, today, serverSlot.capturedAt,
+                        twoDOverride = serverSlot.twoD
+                    )
+                    when (slotKey) {
+                        HistoryStore.SLOT_0930 -> slot0930 = slot
+                        HistoryStore.SLOT_1201 -> slot1 = slot
+                        HistoryStore.SLOT_1400 -> slot1400 = slot
+                        HistoryStore.SLOT_1630 -> slot2 = slot
+                    }
+                }
+            } catch (ignored: Exception) {
+                // Server down / not deployed yet: local capture loop + alarms cover it.
+            }
+            delay(30_000)
         }
     }
 

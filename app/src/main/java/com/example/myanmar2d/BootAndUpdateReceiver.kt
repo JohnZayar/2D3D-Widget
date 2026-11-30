@@ -26,18 +26,9 @@ class BootAndUpdateReceiver : BroadcastReceiver() {
             "android.intent.action.QUICKBOOT_POWERON",
             Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 AlarmScheduler.scheduleAll(context.applicationContext)
-                // The foreground service is the always-on capture engine —
-                // bring it back too, so nothing depends on the app being
-                // opened again after a reboot or an update. (Boot/update
-                // broadcasts are exempt from background FGS-start limits;
-                // the try/catch keeps any OEM refusal harmless because the
-                // alarms above still cover the captures.)
-                // v1.4.3: no enabled-pref any more (the notification toggle
-                // is gone) — the service always restarts.
-                try {
-                    TwoDForegroundService.start(context.applicationContext)
-                } catch (ignored: Exception) {
-                }
+                // v1.4.4: TwoDForegroundService is gone — the server captures
+                // on schedule, so nothing else needs restarting here. The
+                // alarms above stay as the silent local fallback for 2D slots.
             }
         }
     }

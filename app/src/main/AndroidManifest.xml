@@ -37,12 +37,6 @@
             </intent-filter>
         </activity>
 
-        <!-- Status bar ထဲ Live 2D notification ပြရန် အသစ်ထည့်ထားသည် -->
-        <service
-            android:name=".TwoDForegroundService"
-            android:foregroundServiceType="dataSync"
-            android:exported="false" />
-
         <!-- Screen ထိပ်ဆုံးက Live Bar overlay အတွက် အသစ်ထည့်ထားသည် -->
         <service
             android:name=".OverlayTickerService"
