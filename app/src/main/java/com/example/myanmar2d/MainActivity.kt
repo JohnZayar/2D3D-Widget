@@ -521,37 +521,34 @@ private const val CAPTURE_GRACE_SECONDS = 1800
 private fun secondsSinceMidnight(h: Int, m: Int, s: Int) = h * 3600 + m * 60 + s
 
 /**
- * The live number block's blink, MEASURED frame-by-frame from Po's kalock
- * screen recording (2026-10-21, 10 fps green-pixel analysis of the big-number
- * region): a 3.0-second cycle - fully ON for ~2.5 s, fully GONE for
- * ~0.5 s - with INSTANT transitions (adjacent frames flip 1 -> 0 -> 1,
- * no fade at all). The 1 ms ramps below render as hard cuts at any
- * real frame rate. This replaces the v1.3.5-era 6.7 s fade keyframes,
- * whose slow breathing is what Po called "like a heartbeat".
+ * The live number block's blink: a 3.0-second cycle — fully ON for ~2.5 s,
+ * DIMMED (never gone) for ~0.5 s — with INSTANT transitions, so the whole
+ * live number block (big number + SET/Value row) pulses as a single unit.
+ * The alpha is hoisted to ONE shared value in HomeScreen and applied to the
+ * big number AND the live SET/Value row together (Po's group-blink scope).
  *
- * v1.3.9: the alpha is hoisted to ONE shared value in HomeScreen and applied
- * to the big number AND the live SET/Value row together, so the whole block
- * blinks as a single unit (Po's pre-authorized group-blink scope).
+ * v1.4.0: driven by a real-time coroutine timer (LaunchedEffect + delay),
+ * NOT by rememberInfiniteTransition. The infinite-transition version never
+ * visibly animated on Po's phone (Nov 30 video: 38 s in a live window, no
+ * dim at all): Compose pins an infinite transition at its target value
+ * when the system animator duration scale is 0 ("Animation off"), so the
+ * alpha sat at 1f forever. delay() is real time and ignores that setting —
+ * the app's own 2 s live-data loop already proves timer loops run fine on
+ * his phone. Dim floor is 0.35 (Po's corrected spec: a DIM, never fully
+ * gone). This replaces the v1.3.5-era 6.7 s fade keyframes, whose slow
+ * breathing is what Po called "like a heartbeat".
  */
 @Composable
 private fun rememberPulseAlpha(): Float {
-    val infiniteTransition = rememberInfiniteTransition(label = "livePulse")
-    val alpha by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = keyframes {
-                durationMillis = 3000
-                1f at 0
-                1f at 2499
-                0f at 2500
-                0f at 2999
-                1f at 3000
-            },
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulseAlpha"
-    )
+    var alpha by remember { mutableStateOf(1f) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            alpha = 1f
+            delay(2500)
+            alpha = 0.35f
+            delay(500)
+        }
+    }
     return alpha
 }
 
@@ -608,9 +605,9 @@ private fun HomeScreen(
     var lastResetDate by remember { mutableStateOf("") }
     var lastError by remember { mutableStateOf<String?>(null) }
 
-    // v1.3.9 group blink: ONE shared pulse for the whole live number block
+    // v1.4.0 group blink: ONE shared pulse for the whole live number block
     // (big number + SET row + Value row) so they blink as a single unit.
-    // A single rememberInfiniteTransition keeps them perfectly in sync.
+    // A single shared alpha State keeps them perfectly in sync.
     val pulseAlpha = rememberPulseAlpha()
 
 
