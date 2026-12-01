@@ -52,12 +52,15 @@ GloRepository, v1.4.2):
     tick-captured set/value stay in the record. No SetLive key ->
     tick-only, exactly like v1.1.
   - Closing slots (12:01 / 16:30) take the normal live fetch.
-  - 3D (v1.3): SetLive /threed-result-latest is PRIMARY on draw days
-    (1st/16th) — official GLO-backed data with a schedule/phase field,
-    polled at most every 5 min while the draw is "drawing". The old GLO
-    scrape stays ONLY as a fallback when SetLive gives nothing by the
-    16:00 cutoff (or when no key is configured). Backfill of past draws
-    still uses the GLO POST path.
+  - 3D (v1.3.4): the GLO fast portals are PRIMARY again on draw days
+    (1st/16th) — fast-polled every 30 s from 14:30 until the first
+    prize is stored (v1.3's SetLive-primary flip made Dec 1 ~40 min
+    late: /threed-result-latest never delivered, still serving the
+    old Nov 16 draw at 15:57, while GLO had 272375 at 16:00:08).
+    SetLive is the fallback from 16:00 only (existing 5-min cadence
+    + 20/day cap), and the GLO POST confirms the result ~15 min
+    after the fast store (fills last2). Backfill of past draws still
+    uses the GLO POST path.
   - Prices (v1.3): SetLive /market-prices fetched 3x/day (08:00, 12:00,
     16:00 Yangon — prices move slowly), cached in state.json, served
     from /api/prices. A failed fetch keeps the last cached values.
@@ -137,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -872,8 +875,9 @@ def apply_setlive_history_fill(state, date, key, internet, modern, now):
 
 
 # ---------------------------------------------------------------------------
-# SetLive 3D (v1.3) — official GLO-backed 3D, replaces the scrape as the
-# primary source on draw days.
+# SetLive 3D (v1.3) — official GLO-backed 3D. v1.3 made it the PRIMARY
+# source on draw days; v1.3.4 flips it back to FALLBACK (see the Dec 1
+# evidence below) — the GLO fast portals are primary again.
 #
 # VERIFIED on the Free plan (Dec 1 13:30, live curl from Outline-1):
 #   GET /threed-result-latest -> {"result": 1, "message": "success",
@@ -890,21 +894,34 @@ def apply_setlive_history_fill(state, date, key, internet, modern, now):
 # once it is, null on other days. Docs: poll at most every 5 minutes
 # while "drawing".
 #
-# Polling plan (draw days, 1st/16th): nothing before 14:00; one phase
-# check per hour 14:00-14:30; every 5 min from 14:30 while the phase is
-# drawing/delayed (or unknown once past 15:00, when the window should
-# have opened). A stored result for today ends polling for the day. If
-# SetLive still has nothing by 16:00, fall back to the GLO scrape
-# (fetch_and_freeze) and log which source won. Non-draw days: at most
-# ONE check per day, only when the current period's result is missing
-# from history (covers a missed draw day, e.g. the server was down).
-# A per-day cap of 20 polls bounds the worst case (~48/mo).
+# WHY THE FLIP (v1.3.4, Dec 1 pm2 log, grep "3D:"): SetLive NEVER
+# delivered on Dec 1 — polls at 15:36, 15:42, 15:47, 15:52, 15:57 all
+# answered "2026-11-16 already stored (phase ?)", i.e. the answer
+# still served the OLD Nov 16 draw with no phase field, 40 min after
+# the Dec 1 draw. GLO won: 16:00:07 "no SetLive result by 16:00,
+# falling back to GLO scrape" -> 16:00:08 "fast portal first prize
+# 272375 for 2026-12-01 (last2 pending)" -> 16:15:20 "GLO confirmed
+# first prize 272375". The old GLO-primary code (fast-poll from 14:30)
+# would have caught it ~15:17-15:18, inside Po's 15:20 deadline.
+#
+# Polling plan (v1.3.4, draw days, 1st/16th): GLO fast portals every
+# cycle (30 s) from 14:30 until the first prize is stored. SetLive is
+# polled ONLY from 16:00, and only while GLO still has nothing — its
+# existing gate (_setlive_3d_due: 5-min cadence once past 15:00 with
+# unknown phase; the 14:00-14:30 hourly phase check no longer runs,
+# because the phase is irrelevant to the post-16:00 cadence) and the
+# 20/day cap still bound it. A stored result (either source) ends all
+# 3D polling for the day; the 15-min GLO cadence still confirms the
+# stored result via POST (fills last2). Non-draw days: at most ONE
+# SetLive check per day, only when the current period's result is
+# missing from history (covers a missed draw day, e.g. the server was
+# down). A per-day cap of 20 polls bounds the worst case (~48/mo).
 # ---------------------------------------------------------------------------
 SETLIVE_3D_URL = "https://setlive.myanmarnode.com/api/v1/threed-result-latest"
 SETLIVE_3D_DRAW_START_HOUR = 14          # start polling at 14:00 Yangon
 SETLIVE_3D_DRAWING_INTERVAL_SECONDS = 300
 SETLIVE_3D_IDLE_INTERVAL_SECONDS = 3600
-SETLIVE_3D_FALLBACK_CUTOFF_MINUTES = 16 * 60   # 16:00 -> GLO fallback
+SETLIVE_3D_FALLBACK_CUTOFF_MINUTES = 16 * 60   # 16:00 -> SetLive fallback
 SETLIVE_3D_MAX_POLLS_PER_DAY = 20
 SETLIVE_3D_PHASES = ("upcoming", "drawing", "delayed", "done")
 
@@ -1591,6 +1608,13 @@ def fetch_from_thairath(day, month, year_ce):
     expected = "งวดประจำวันที่ %d %s %d" % (int(day.lstrip("0") or "0"), THAI_MONTHS[month_idx], be_year)
     if expected not in html:
         return None
+    # v1.3.4: the number now lives in an embedded JSON blob —
+    # "prizes":{"1":{"info":[1,6000000],"data":["272375"]},...} — the
+    # visible text after the label is CSS, not digits (verified live
+    # Dec 1: kapook parsed, thairath's old text search did not).
+    m = re.search(r'"prizes"\s*:\s*\{\s*"1"\s*:\s*\{[^}]*"data"\s*:\s*\[\s*"(\d{6})"', html)
+    if m:
+        return m.group(1)
     text = re.sub(r"<[^>]*>", " ", html)
     pos = 0
     while True:
@@ -2073,11 +2097,11 @@ class Scheduler:
         return False
 
     def _setlive_3d_due(self, now, now_minutes):
-        """True when a SetLive 3D poll is due right now (draw day, result
-        not stored yet). Nothing before 14:00; one phase check per hour
-        14:00-14:30; every 5 min from 14:30 while drawing/delayed (or
-        unknown once past 15:00, when the window should have opened).
-        Capped at SETLIVE_3D_MAX_POLLS_PER_DAY per day."""
+        """True when a SetLive 3D poll is due right now. v1.3.4: this
+        gate is only reached from 16:00 (SetLive is the fallback now),
+        so the 14:00-14:30 hourly phase check below never fires — the
+        phase is unknown at 16:00 and the else branch already polls
+        every 5 min then. Capped at SETLIVE_3D_MAX_POLLS_PER_DAY/day."""
         if now_minutes < SETLIVE_3D_DRAW_START_HOUR * 60:
             return False
         today = fmt_date(now)
@@ -2278,27 +2302,49 @@ class Scheduler:
             elif self._history_backfill_due(now, now_seconds, today):
                 changed = self._poll_setlive_history(now, "hourly") or changed
 
-        # 3. 3D (v1.3): SetLive is PRIMARY on draw days; the GLO scrape
-        # is only the fallback (16:00 cutoff, or no key / auth failed).
-        # Non-draw days and the backfill keep the v1.2 GLO cadence.
+        # 3. 3D (v1.3.4): GLO is PRIMARY again on draw days — Dec 1
+        # proved SetLive /threed-result-latest never delivers in time
+        # (still serving the old Nov 16 draw at 15:57, phase absent),
+        # while the GLO fast portals had 272375 at 16:00:08. The fast
+        # portals are polled every cycle (30 s) from 14:30 until the
+        # first prize is stored; SetLive is only the fallback, polled
+        # from 16:00 while GLO still has nothing, on its existing
+        # schedule (_setlive_3d_due: 5-min cadence once past 15:00
+        # with unknown phase) under the 20/day cap — the two sources
+        # run in parallel after 16:00 and the first stored result
+        # wins. A stored result ends all 3D polling for the day; the
+        # 15-min GLO cadence below still confirms it via POST (fills
+        # last2). Non-draw days and the backfill keep the v1.2 GLO
+        # cadence.
         now_minutes = now.hour * 60 + now.minute
         is_draw_day = now.day in (1, 16)
-        if (is_draw_day and not has_current_period_result(self.state, now)
-                and self.setlive_key and not self.setlive_auth_failed
-                and not self.setlive_3d_auth_failed):
-            if now_minutes >= SETLIVE_3D_FALLBACK_CUTOFF_MINUTES:
-                if not self.setlive_3d_exhausted:
-                    log("3D: no SetLive result by 16:00, falling back to GLO scrape")
-                    self.setlive_3d_exhausted = True
+        # Fresh flag each draw day: the 16:00 fallback line must print
+        # on every draw day it is needed, not just the first (the flag
+        # was never reset in v1.3 — Dec 16 would have stayed silent).
+        # Resetting before 16:00 is safe: the flag is only read at or
+        # after the cutoff, and a stored result skips that branch.
+        if is_draw_day and now_minutes < SETLIVE_3D_FALLBACK_CUTOFF_MINUTES:
+            self.setlive_3d_exhausted = False
+        if is_draw_day and not has_current_period_result(self.state, now):
+            if is_draw_pending(now):
+                # GLO primary: fast portals every cycle from 14:30.
                 fetch_and_freeze(self.state, now)
                 changed = True
                 self.last_glo_check = time.time()
-            elif self._setlive_3d_due(now, now_minutes):
-                changed = self._poll_setlive_3d(now) or changed
-        elif is_draw_pending(now) and not has_current_period_result(self.state, now):
-            fetch_and_freeze(self.state, now)
-            changed = True
-            self.last_glo_check = time.time()
+            # SetLive fallback (v1.3.4): from 16:00, only while GLO
+            # still has nothing. Re-checks the stored result because
+            # the GLO branch above may just have stored it — in that
+            # case SetLive is never polled (Po: "if GLO already stored
+            # the result, SetLive 3D polling stops for the day").
+            if (self.setlive_key and not self.setlive_auth_failed
+                    and not self.setlive_3d_auth_failed
+                    and now_minutes >= SETLIVE_3D_FALLBACK_CUTOFF_MINUTES
+                    and not has_current_period_result(self.state, now)):
+                if not self.setlive_3d_exhausted:
+                    log("3D: no GLO result by 16:00, falling back to SetLive")
+                    self.setlive_3d_exhausted = True
+                if self._setlive_3d_due(now, now_minutes):
+                    changed = self._poll_setlive_3d(now) or changed
         elif time.time() - self.last_glo_check >= 900:
             fetch_and_freeze(self.state, now)
             changed = True

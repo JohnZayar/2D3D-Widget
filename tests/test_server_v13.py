@@ -385,62 +385,86 @@ class Scheduler3DTests(unittest.TestCase):
         sched.cycle()
         self.assertEqual(len(self.three_d_calls), 0)
 
-    def test_phase_check_once_per_hour_1400_to_1430(self):
+    def test_no_setlive_3d_poll_before_1600(self):
+        # v1.3.4: SetLive is the fallback from 16:00 only — the old
+        # 14:00-14:30 hourly phase check no longer runs (the phase is
+        # irrelevant to the post-16:00 cadence). Nothing runs before
+        # 14:30 either: the draw-day branch swallows the 15-min
+        # cadence until a result is stored (same as v1.3-with-key).
         sched = self._sched(dt(2026, 12, 1, 14, 5))
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 1)
-        self.assertEqual(sched.setlive_3d_phase, "drawing")
-        # 20 min later: hourly gate still closed.
+        self.assertEqual(len(self.three_d_calls), 0)
+        self.assertEqual(len(self.glo_calls), 0)
+        # 20 min later: still no SetLive, still no GLO call.
         srv.now_yangon = lambda: dt(2026, 12, 1, 14, 25)
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 1)
+        self.assertEqual(len(self.three_d_calls), 0)
+        self.assertEqual(len(self.glo_calls), 0)
 
-    def test_drawing_polls_every_5_min(self):
+    def test_glo_fast_polls_every_cycle_from_1430(self):
+        # v1.3.4: GLO is primary — the fast portals are polled every
+        # cycle (30 s) from 14:30 until the first prize is stored;
+        # SetLive is not polled at all before 16:00.
         sched = self._sched(dt(2026, 12, 1, 14, 35))
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 1)
-        # 2 min later: 5-min gate closed.
+        self.assertEqual(len(self.glo_calls), 1)
+        self.assertEqual(len(self.three_d_calls), 0)
+        # 2 min later: GLO again (30 s cadence, no 5-min gate).
         srv.now_yangon = lambda: dt(2026, 12, 1, 14, 37)
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 1)
-        # 6 min after the first poll: gate open.
-        sched.setlive_3d_last_poll = time.time() - 301
+        self.assertEqual(len(self.glo_calls), 2)
+        self.assertEqual(len(self.three_d_calls), 0)
+        # 6 min after the first poll: GLO again, still no SetLive.
+        srv.now_yangon = lambda: dt(2026, 12, 1, 14, 41)
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 2)
+        self.assertEqual(len(self.glo_calls), 3)
+        self.assertEqual(len(self.three_d_calls), 0)
 
-    def test_result_recorded_stops_polling(self):
+    def test_setlive_fallback_result_recorded_stops_polling(self):
+        # v1.3.4: the SetLive fallback (from 16:00) stores the result
+        # when GLO has nothing — and a stored result ends all 3D
+        # polling for the day.
         self.three_d_payload = {"result": 1, "data": {
             "draw_date": "2026-12-01", "first_prize_number": "123456",
             "threed_number": "456",
             "schedule": {"phase": "done"}}}
-        sched = self._sched(dt(2026, 12, 1, 14, 35))
+        sched = self._sched(dt(2026, 12, 1, 16, 5))
         sched.cycle()
         self.assertEqual(len(self.three_d_calls), 1)
         self.assertEqual(sched.state["glo_cached"]["firstPrize"], "123456")
         self.assertEqual(sched.state["history3d"][0]["last3"], "456")
         # Next cycle: result stored, no more SetLive 3D polls.
-        srv.now_yangon = lambda: dt(2026, 12, 1, 14, 45)
+        srv.now_yangon = lambda: dt(2026, 12, 1, 16, 6)
         sched.setlive_3d_last_poll = time.time() - 301
         sched.cycle()
         self.assertEqual(len(self.three_d_calls), 1)
 
-    def test_glo_fallback_at_1600_cutoff(self):
+    def test_setlive_fallback_at_1600_cutoff(self):
+        # v1.3.4: from 16:00, GLO keeps fast-polling AND SetLive is
+        # polled as the fallback (5-min cadence) — first stored result
+        # wins. The drawing payload carries no result, so nothing is
+        # stored and both keep running.
         sched = self._sched(dt(2026, 12, 1, 16, 5))
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 0)
+        self.assertEqual(len(self.three_d_calls), 1)
         self.assertTrue(sched.setlive_3d_exhausted)
         self.assertEqual(len(self.glo_calls), 1)
-        # Second cycle after the cutoff: GLO again, no SetLive 3D.
+        # Second cycle after the cutoff: GLO again, SetLive 5-min gate
+        # still closed.
         srv.now_yangon = lambda: dt(2026, 12, 1, 16, 6)
         sched.cycle()
-        self.assertEqual(len(self.three_d_calls), 0)
+        self.assertEqual(len(self.three_d_calls), 1)
         self.assertEqual(len(self.glo_calls), 2)
 
     def test_per_day_poll_cap(self):
-        sched = self._sched(dt(2026, 12, 1, 14, 35))
+        # v1.3.4: the 20/day cap still bounds the SetLive fallback
+        # (checked at 16:05 now — before 16:00 SetLive is not polled
+        # at all, so the cap is moot there). GLO is unaffected by it.
+        sched = self._sched(dt(2026, 12, 1, 16, 5))
         sched.setlive_3d_polls["2026-12-01"] = 20
         sched.cycle()
         self.assertEqual(len(self.three_d_calls), 0)
+        self.assertEqual(len(self.glo_calls), 1)
 
     def test_non_draw_day_one_check_only_when_missing(self):
         self.three_d_payload = REAL_3D_PAYLOAD  # Nov 16 draw now stored
@@ -470,25 +494,31 @@ class Scheduler3DTests(unittest.TestCase):
         self.assertEqual(len(self.three_d_calls), 0)
         self.assertEqual(len(self.prices_calls), 0)
         self.assertEqual(sched.state["setlive"]["calls"], 0)
+        # v1.3.4: GLO is primary and needs no key — it runs.
+        self.assertEqual(len(self.glo_calls), 1)
 
     def test_3d_auth_failure_disables_only_3d(self):
         # A 401 on the 3D endpoint disables 3D only (v1.3 isolation):
         # the shared flag stays clear so the 2D override keeps working.
+        # v1.3.4: the 401 only surfaces at the 16:00 fallback poll —
+        # before that SetLive 3D is never called. GLO keeps running.
         def _auth_fail(key, timeout=10):
             self.three_d_calls.append(key)
             return (None, "HTTP 401", 401)
 
         srv.fetch_setlive_3d = _auth_fail
-        sched = self._sched(dt(2026, 12, 1, 14, 35))
+        sched = self._sched(dt(2026, 12, 1, 16, 5))
         sched.cycle()
         self.assertEqual(len(self.three_d_calls), 1)
         self.assertTrue(sched.setlive_3d_auth_failed)
         self.assertFalse(sched.setlive_auth_failed)
+        self.assertEqual(len(self.glo_calls), 1)
         # A second cycle makes no further SetLive 3D attempts.
-        srv.now_yangon = lambda: dt(2026, 12, 1, 14, 45)
+        srv.now_yangon = lambda: dt(2026, 12, 1, 16, 6)
         sched.setlive_3d_last_poll = time.time() - 301
         sched.cycle()
         self.assertEqual(len(self.three_d_calls), 1)
+        self.assertEqual(len(self.glo_calls), 2)
 
     def test_prices_fetched_once_per_slot(self):
         sched = self._sched(dt(2026, 12, 1, 12, 0))
@@ -535,15 +565,16 @@ class Scheduler3DTests(unittest.TestCase):
     def test_shared_credit_counter_counts_3d_and_prices(self):
         sched = self._sched(dt(2026, 12, 1, 14, 35))
         sched.cycle()
-        # 1 x 3D poll (drawing, no result yet) + 1 x prices (0800 slot
-        # due) + 1 x history backfill (both opening slots are null at
-        # 14:35 — past the tick grace and the live window).
-        self.assertEqual(sched.state["setlive"]["calls"], 3)
+        # v1.3.4: no 3D SetLive poll before 16:00 — 1 x prices (0800
+        # slot due) + 1 x history backfill (both opening slots are
+        # null at 14:35 — past the tick grace and the live window).
+        self.assertEqual(sched.state["setlive"]["calls"], 2)
         srv.now_yangon = lambda: dt(2026, 12, 1, 16, 0)
         sched.setlive_3d_last_poll = time.time() - 301
         sched.cycle()
-        # 16:00 is past the cutoff -> GLO fallback, no 3D call; prices
-        # 1200 slot -> 1 call; history backfill @45 retry -> 1 call.
+        # 16:00: 1 x SetLive 3D fallback + 1 x prices (1200 slot) + 1 x
+        # history backfill @45 retry — same total as v1.3 (5), the 3D
+        # call just moved from 14:35 to the 16:00 fallback window.
         self.assertEqual(sched.state["setlive"]["calls"], 5)
 
 
@@ -627,7 +658,8 @@ class AuthIsolationTests(unittest.TestCase):
             setattr(srv, name, fn)
 
     def test_3d_401_does_not_kill_2d_override(self):
-        srv.now_yangon = lambda: dt(2026, 12, 1, 14, 35)
+        # v1.3.4: the 3D 401 surfaces at the 16:00 fallback poll.
+        srv.now_yangon = lambda: dt(2026, 12, 1, 16, 5)
         sched = srv.Scheduler(self.state_path, poll_seconds=30, setlive_key="k")
         sched.cycle()
         self.assertTrue(sched.setlive_3d_auth_failed)

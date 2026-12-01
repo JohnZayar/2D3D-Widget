@@ -483,7 +483,7 @@ class PollConstantsTests(unittest.TestCase):
                          - srv.SETLIVE_POLL_START_MINUTES + 1, 6)
 
     def test_version(self):
-        self.assertEqual(srv.VERSION, "1.3.3")
+        self.assertEqual(srv.VERSION, "1.3.4")
 
 
 if __name__ == "__main__":

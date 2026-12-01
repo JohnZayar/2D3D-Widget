@@ -1,4 +1,4 @@
-# my2d-server v1.3.3 — Myanmar 2D server fetcher (for app v1.4.7+)
+# my2d-server v1.3.4 — Myanmar 2D server fetcher (for app v1.4.7+)
 
 Server-side fetcher for the Myanmar 2D app. It runs on Outline-1 and does
 the fetching the phone used to do, on a fixed schedule:
@@ -10,7 +10,8 @@ the fetching the phone used to do, on a fixed schedule:
   feed (the same number every Myanmar 2D app shows — see below)
 - **v1.3:** 3D comes from SetLive (`/threed-result-latest`, official
   GLO-backed) on draw days, with the GLO scrape kept only as a
-  16:00 fallback; gold + USD prices from SetLive (`/market-prices`,
+  16:00 fallback (flipped back in v1.3.4 — see below); gold + USD
+  prices from SetLive (`/market-prices`,
   3x/day) for the app's Live bar
 - **v1.3.1:** the Free plan delays the WHOLE `/twod-result-live`
   answer ~15 min, so the live poll cap is 20 min (the values only
@@ -25,6 +26,12 @@ the fetching the phone used to do, on a fixed schedule:
   the 2D poll and the history backfill — the Free plan's 15-min delay
   makes earlier polls pure waste (~400 credits/mo worst, inside the
   Free 500).
+- **v1.3.4:** 3D is back to GLO-primary (see "3D via GLO" below)
+  — Dec 1 proved SetLive `/threed-result-latest` never delivers in
+  time (still the old Nov 16 draw at 15:57), while GLO had 272375 at
+  16:00:08. SetLive is the fallback from 16:00 only. Thairath's page
+  shape changed (number now in an embedded JSON blob) — the parser
+  reads that first, old text search kept as fallback.
 - **v1.3.3:** the USD parser is fixed for the VERIFIED
   `/market-prices` shape (Dec 1 16:00 pm2 log): `currencies` is a
   list of `{series: {code}, quote: {buy, sell}}` items — the code
@@ -46,7 +53,7 @@ Python standard library ONLY — no pip packages to install.
 
 ## API
 
-- `GET /api/health` → `{"ok": true, "version": "1.3.3", "time": "..."}`
+- `GET /api/health` → `{"ok": true, "version": "1.3.4", "time": "..."}`
 - `GET /api/live` → `{"set": 1467.12, "value": 54916.64, "updatedAt": "2026-11-30 14:19:30", "date": "2026-11-30"}`
 - `GET /api/slots?date=YYYY-MM-DD` → `{"date": "...", "slots": {"0930": {...}|null, "1201": ..., "1400": ..., "1630": ...}}`
   An opening slot overridden by SetLive carries extra fields:
@@ -63,20 +70,35 @@ State lives in `/root/my2d-server/state.json` (created on first run).
 The server listens on `127.0.0.1:8091` only — it is reached from outside
 through the Cloudflare tunnel as `https://2dapi.23ledger.com`.
 
-## 3D via SetLive (v1.3)
+## 3D via GLO (v1.3.4 — flipped back from SetLive-primary)
 
-On draw days (1st/16th) the server polls `GET /threed-result-latest`
-instead of scraping GLO: official GLO-backed data, with a `schedule`
-object whose `phase` says `upcoming` / `drawing` / `delayed` / `done`.
-Polling: nothing before 14:00, one phase check per hour 14:00–14:30,
-every 5 minutes from 14:30 while the phase is `drawing`/`delayed` (or
-unknown once past 15:00). A stored result for today ends polling for
-the day. If SetLive still has nothing by 16:00, the old GLO scrape
-runs as the fallback and the log says which source won. Non-draw days:
-at most one check per day, only when the current period's result is
-missing from history (a missed draw day). Backfill of older draws
-still uses the GLO POST path. With no key, 3D runs exactly like v1.2
-(GLO scrape only).
+On draw days (1st/16th) the GLO fast portals (sanook / kapook /
+thairath race — first valid result wins) are polled every 30 seconds
+from 14:30 until the first prize is stored; the GLO POST then
+confirms it ~15 min later (fills `last2`). SetLive
+`GET /threed-result-latest` is only the fallback: polled from 16:00
+while GLO still has nothing, every 5 minutes under the 20/day cap —
+the two sources run in parallel after 16:00 and the first stored
+result wins. A stored result ends all 3D polling for the day.
+
+Why the flip: Dec 1 proved SetLive never delivers in time — its
+polls at 15:36–15:57 all answered "2026-11-16 already stored (phase
+?)" (the old draw, no phase field), 40 min after the Dec 1 draw,
+while GLO had first prize 272375 at 16:00:08 and confirmed it at
+16:15:20. GLO-primary would have caught it ~15:17–15:18, inside the
+15:20 deadline. Non-draw days: at most one SetLive check per day,
+only when the current period's result is missing from history (a
+missed draw day). Backfill of older draws still uses the GLO POST
+path. With no key, 3D runs exactly like v1.2 (GLO scrape only).
+
+Log lines to watch on a draw day: `3D: fast portal first prize
+<6 digits> for <date> (last2 pending)` (GLO won), then `3D: GLO
+confirmed first prize <6 digits> for <date>` (~15 min later);
+`3D: no GLO result by 16:00, falling back to SetLive` (only when
+GLO is still empty at 16:00), then `3D: SetLive first prize ...`
+or `SetLive 3D: no result yet (phase ...)` / `SetLive 3D: <date>
+already stored (phase ...)` (the stale-answer signature — the
+answer still serves an old draw).
 
 ## Market prices (v1.3)
 
@@ -96,8 +118,9 @@ values only appear at ~slot+18min. v1.3.2 polls only inside
 ~264/mo worst (~176 typical, since the override usually lands at
 slot+18min and stops the poll). Sat/Sun are skipped entirely for the
 2D poll and the backfill (no SET trading), and a closed/holiday day
-stops 2D polling once a SetLive answer says so. 3D drawing polls
-~48/mo worst, prices ~90/mo, history backfill ~0 on a normal day.
+stops 2D polling once a SetLive answer says so. 3D SetLive fallback polls ~0/mo on a normal day (only when
+GLO has nothing by 16:00 — at most a few per draw day), prices
+~90/mo, history backfill ~0 on a normal day.
 Total ~400/mo worst — inside the Free 500. One shared monthly
 counter (all SetLive calls) with a warning logged at 400. The server
 never uses the SSE live stream. (v1.3.1 polled from slot+0 and cost
@@ -241,10 +264,10 @@ Add one record, exactly like the existing `api.23ledger.com` one:
 
 ## Step 2 — Upload + unzip (Termius, host Outline-1)
 
-SFTP-upload `my2d-server-v1.3.3.zip` into `/tmp`
+SFTP-upload `my2d-server-v1.3.4.zip` into `/tmp`
 (Termius may rename it to a UUID name — that is fine).
 **If the file lands in /root instead of /tmp** (the SFTP file browser
-sometimes defaults there), unzip from `/root/my2d-server-v1.3.3.zip`
+sometimes defaults there), unzip from `/root/my2d-server-v1.3.4.zip`
 instead — see the note below.
 
 Then in the terminal, one command at a time:
@@ -266,10 +289,10 @@ Then check the version (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.3", "time": "..."}`. If it
+Expected: `{"ok": true, "version": "1.3.4", "time": "..."}`. If it
 still says `1.3.2`, the OLD zip was unzipped (check where the new zip
 actually landed with `ls -l /root/*.zip /tmp/*.zip` and unzip the
-`my2d-server-v1.3.3.zip` file directly).
+`my2d-server-v1.3.4.zip` file directly).
 
 ## Step 3 — Start it with pm2 (Termius, host Outline-1)
 
@@ -285,7 +308,7 @@ Check it answers (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.3", "time": "..."}`
+Expected: `{"ok": true, "version": "1.3.4", "time": "..."}`
 
 Check the live data too (separate command):
 
