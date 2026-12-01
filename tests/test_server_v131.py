@@ -594,10 +594,11 @@ class PricesUsdParsingTests(unittest.TestCase):
         self.assertEqual(self._usd(
             {"data": {"currencies": {"USD": {"rate": 5420}}}}), 5420)
 
-    def test_dict_keyed_buy_sell_prefers_buy(self):
+    def test_dict_keyed_buy_sell_prefers_sell(self):
+        # v1.3.3: usd_mmk is the SELL price (was buy 5400).
         self.assertEqual(self._usd(
             {"data": {"currencies": {"USD": {"buy": 5400, "sell": 5440}}}}),
-            5400)
+            5440)
 
     def test_list_code_rate(self):
         self.assertEqual(self._usd(
@@ -605,9 +606,10 @@ class PricesUsdParsingTests(unittest.TestCase):
                                      {"code": "THB", "rate": 150}]}}), 5420)
 
     def test_list_code_buy_sell(self):
+        # v1.3.3: sell preferred (was buy 5400).
         self.assertEqual(self._usd(
             {"data": {"currencies": [{"code": "USD", "buy": 5400,
-                                      "sell": 5440}]}}), 5400)
+                                      "sell": 5440}]}}), 5440)
 
     def test_list_currency_code_key(self):
         self.assertEqual(self._usd(
@@ -629,8 +631,9 @@ class PricesUsdParsingTests(unittest.TestCase):
             {"data": {"currencies": {"USD": "5,420"}}}), 5420.0)
 
     def test_flat_dict_value(self):
+        # v1.3.3: sell preferred (was buy 5400).
         self.assertEqual(self._usd(
-            {"data": {"USD": {"buy": 5400, "sell": 5440}}}), 5400)
+            {"data": {"USD": {"buy": 5400, "sell": 5440}}}), 5440)
 
     def test_flat_number(self):
         self.assertEqual(self._usd({"data": {"usd": 5420}}), 5420)

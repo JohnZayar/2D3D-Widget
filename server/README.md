@@ -1,4 +1,4 @@
-# my2d-server v1.3.1 — Myanmar 2D server fetcher (for app v1.4.7+)
+# my2d-server v1.3.3 — Myanmar 2D server fetcher (for app v1.4.7+)
 
 Server-side fetcher for the Myanmar 2D app. It runs on Outline-1 and does
 the fetching the phone used to do, on a fixed schedule:
@@ -20,6 +20,18 @@ the fetching the phone used to do, on a fixed schedule:
   The USD/grade prices parsing is hardened (the first live fetch
   parsed gold but `usd_mmk` and `grade` came back null) and every
   prices fetch logs the response shape for the next deploy.
+- **v1.3.2:** the live 2D poll starts at slot+15min ([slot+15min,
+  slot+20min], ~6 polls/slot) and Sat/Sun are skipped entirely for
+  the 2D poll and the history backfill — the Free plan's 15-min delay
+  makes earlier polls pure waste (~400 credits/mo worst, inside the
+  Free 500).
+- **v1.3.3:** the USD parser is fixed for the VERIFIED
+  `/market-prices` shape (Dec 1 16:00 pm2 log): `currencies` is a
+  list of `{series: {code}, quote: {buy, sell}}` items — the code
+  lives in `series.code` and the prices in `quote` as strings.
+  `usd_mmk` is now the SELL price (5310 on Dec 1; buy 5210),
+  consistent with gold's sell display. The grade already resolved
+  on the real shape (`"16peye"` stored) — no grade change needed.
 
 The app reads from it when opened — no background service, no
 notification, nothing missed, and it opens on plain mobile data (no VPN).
@@ -34,7 +46,7 @@ Python standard library ONLY — no pip packages to install.
 
 ## API
 
-- `GET /api/health` → `{"ok": true, "version": "1.3.1", "time": "..."}`
+- `GET /api/health` → `{"ok": true, "version": "1.3.3", "time": "..."}`
 - `GET /api/live` → `{"set": 1467.12, "value": 54916.64, "updatedAt": "2026-11-30 14:19:30", "date": "2026-11-30"}`
 - `GET /api/slots?date=YYYY-MM-DD` → `{"date": "...", "slots": {"0930": {...}|null, "1201": ..., "1400": ..., "1630": ...}}`
   An opening slot overridden by SetLive carries extra fields:
@@ -119,7 +131,7 @@ entirely for the backfill (no SET trading), like the live poll. A
 v1.4.7 to display a backfilled slot (its `fetchSlots` used to skip any
 slot with null set/value).
 
-## Market prices parsing (v1.3.1)
+## Market prices parsing (v1.3.1, verified shape v1.3.3)
 
 The first live `/market-prices` fetch (Dec 1 14:18) parsed gold (buy
 10,170,000 / sell 10,270,000 MMK per kyattha) but `usd_mmk` and `grade`
@@ -136,6 +148,19 @@ Every prices fetch also logs one debug line with the response's
 top-level keys, the gold item's keys, and the first 400 chars of the
 currencies fragment — read it with `pm2 logs my2d-server` if USD or
 the grade still miss after a deploy.
+
+**v1.3.3 — the shape is now VERIFIED** (Dec 1 16:00 pm2 log):
+`currencies` is a list of items shaped `{"series": {"code": "usd",
+"slug": "currency-usd", "name": {"en": "United States Dollar", ...}},
+"quote": {"buy": "5210", "sell": "5310", ...}}` — the code lives in
+`series.code`, the prices in `quote` as strings; `gold` is a list of
+grade items shaped `{"series": {"code": "16peye", ...}, "quote":
+{"buy": "10170000", "sell": "10270000"}, "stale": false}`. The
+parser reads the nested series code (previously every item looked
+anonymous, so USD always missed) and `usd_mmk` is the SELL price
+(5310), consistent with gold's sell display. The 16:00 fetch also
+proved the grade already resolves on this shape (`"16peye"` stored
+in `/api/prices`) — no grade change was needed.
 
 ## SetLive opening-slot numbers (v1.2)
 
@@ -216,10 +241,10 @@ Add one record, exactly like the existing `api.23ledger.com` one:
 
 ## Step 2 — Upload + unzip (Termius, host Outline-1)
 
-SFTP-upload `my2d-server-v1.3.1.zip` into `/tmp`
+SFTP-upload `my2d-server-v1.3.3.zip` into `/tmp`
 (Termius may rename it to a UUID name — that is fine).
 **If the file lands in /root instead of /tmp** (the SFTP file browser
-sometimes defaults there), unzip from `/root/my2d-server-v1.3.1.zip`
+sometimes defaults there), unzip from `/root/my2d-server-v1.3.3.zip`
 instead — see the note below.
 
 Then in the terminal, one command at a time:
@@ -241,10 +266,10 @@ Then check the version (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.1", "time": "..."}`. If it
-still says `1.1.0`, the OLD zip was unzipped (check where the new zip
+Expected: `{"ok": true, "version": "1.3.3", "time": "..."}`. If it
+still says `1.3.2`, the OLD zip was unzipped (check where the new zip
 actually landed with `ls -l /root/*.zip /tmp/*.zip` and unzip the
-`my2d-server-v1.3.1.zip` file directly).
+`my2d-server-v1.3.3.zip` file directly).
 
 ## Step 3 — Start it with pm2 (Termius, host Outline-1)
 
@@ -260,7 +285,7 @@ Check it answers (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.1", "time": "..."}`
+Expected: `{"ok": true, "version": "1.3.3", "time": "..."}`
 
 Check the live data too (separate command):
 

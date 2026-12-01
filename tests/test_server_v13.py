@@ -216,7 +216,8 @@ class PricesParsingTests(unittest.TestCase):
         self.assertEqual(out["gold"]["grade"], "16peye")
         self.assertEqual(out["gold"]["buy"], 7650000)
         self.assertEqual(out["gold"]["sell"], 7700000)
-        self.assertEqual(out["usd_mmk"], 5420)
+        # v1.3.3: usd_mmk is the SELL price (was buy 5420).
+        self.assertEqual(out["usd_mmk"], 5460)
 
     def test_layout_b_string_prices(self):
         out = srv.extract_prices(self.LAYOUT_B)
@@ -228,7 +229,8 @@ class PricesParsingTests(unittest.TestCase):
         out = srv.extract_prices(self.LAYOUT_C)
         self.assertEqual(out["gold"]["buy"], 7650000)
         self.assertEqual(out["gold"]["sell"], 7700000)
-        self.assertEqual(out["usd_mmk"], 5420)
+        # v1.3.3: usd_mmk is the SELL price (was buy 5420).
+        self.assertEqual(out["usd_mmk"], 5460)
 
     def test_16peye_preferred_over_15peye(self):
         payload = {"data": {"myanmar_gold": [
@@ -499,7 +501,8 @@ class Scheduler3DTests(unittest.TestCase):
         self.assertEqual(prices["date"], "2026-12-01")
         self.assertEqual(prices["slots_done"], ["0800", "1200"])
         self.assertEqual(prices["gold"]["sell"], 7700000)
-        self.assertEqual(prices["usd_mmk"], 5420)
+        # v1.3.3: LAYOUT_A USD buy 5420 / sell 5460 -> sell is stored.
+        self.assertEqual(prices["usd_mmk"], 5460)
         self.assertIsNotNone(prices["updatedAt"])
         # Same slot again: no second fetch.
         srv.now_yangon = lambda: dt(2026, 12, 1, 12, 30)

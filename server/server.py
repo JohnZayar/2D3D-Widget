@@ -97,6 +97,17 @@ GloRepository, v1.4.2):
     tick set/value/tick_2d/capturedAt kept, source "setlive-history");
     a record that already has setlive_2d is never touched.
 
+  - v1.3.3 (USD fix, Po's choice Dec 1 18:14): the Dec 1 16:00 pm2 log
+    revealed the exact /market-prices shape — currencies is a list of
+    {series: {code}, quote: {buy, sell}} items, so the code lives in
+    series.code and _price_item_code now reads it; usd_mmk stayed null
+    before because every item looked anonymous. usd_mmk is now the
+    SELL price (5310 on Dec 1, buy 5210), consistent with gold's sell
+    display; mid/rate then buy remain as fallbacks. The same 16:00
+    fetch proved the grade already resolves ("16peye" stored in
+    /api/prices) — no grade change was needed, only a regression test
+    pinning the verified shape.
+
 Credit budget (Free plan, 500/month, 3 req/min): the live 2D polls
 dominate — the Free answer is a 15-min-delayed snapshot, so the values
 only appear at ~slot+18min and the 60s poll runs inside
@@ -126,7 +137,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -1081,10 +1092,21 @@ def live_bar_thai(state, now):
 # kyattha, grades 16 Pe Ye / 15 Pe Ye / New 16 / New 15, buy/sell +
 # deltas); GET /market-prices/currencies the currency-only call.
 #
-# The exact /market-prices response shape is NOT yet verified from a
-# live call (never call SetLive keyless — the WAF blocks it), so the
-# parser below tries several layouts and never crashes; the first real
-# response at deploy time settles it. Prices move slowly: fetch 3x/day
+# The /market-prices response shape is VERIFIED from the live Dec 1
+# 16:00 fetch (pm2 log): top-level keys as_of/currencies/gold/petrol/
+# regions/world_gold; `currencies` is a LIST of items shaped
+# {"series": {"id": 42, "kind": "currency", "code": "usd", "slug":
+# "currency-usd", "name": {"en": "United States Dollar", "my": "..."},
+# "unit": "unit", "quote_type": "two_way", "quote_currency": "MMK",
+# "symbol": "$", "region": null}, "quote": {"recorded_at": ...,
+# "date": "2026-12-01", "buy": "5210", "sell": "5310", ...}} — the
+# code lives in series.code and the prices in quote (as STRINGS);
+# `gold` is a list of grade items shaped {"series": {"code":
+# "16peye", ...}, "quote": {"buy": "10170000", "sell": "10270000"},
+# "stale": false}. The parser below still tries the older layouts
+# too (v1.3/v1.3.1 guesses) and never crashes; a failed fetch keeps
+# serving the last cached values; a failed slot retries at most once
+# an hour so a broken endpoint cannot burn credits.
 # (08:00, 12:00, 16:00 Yangon, ~90 calls/month). A failed fetch keeps
 # serving the last cached values; a failed slot retries at most once an
 # hour so a broken endpoint cannot burn credits.
@@ -1190,6 +1212,17 @@ def _price_item_code(item):
         v = item.get(key)
         if isinstance(v, str) and v.strip():
             return v.strip().lower()
+    # v1.3.3: the verified /market-prices shape nests the descriptor in
+    # item["series"] ({"code": "usd", "slug": "currency-usd", "name":
+    # {"en": "United States Dollar", "my": "..."}}) — the item itself
+    # has no top-level code/name, so without this every item looked
+    # anonymous and the USD match always missed.
+    series = item.get("series")
+    if isinstance(series, dict):
+        for key in ("code", "slug", "name"):
+            v = series.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip().lower()
     return ""
 
 
@@ -1259,17 +1292,19 @@ def _pick_currency_item(container, want="usd"):
 
 
 def _usd_from_item(item):
-    """The single USD/MMK quote from a currency item dict: buy first,
-    then mid / rate / value / price / mmk, then sell. Returns float
-    or None."""
-    usd = _price_field(item, ("buy", "buy_price", "buy_rate", "bid",
-                              "kyattha_buy", "kyattha_mmk_buy", "mmk_buy"))
+    """The single USD/MMK quote from a currency item dict: sell first
+    (v1.3.3: the displayed dollar price is the sell price, consistent
+    with gold's sell display — the 16:00 Dec 1 answer carries buy 5210
+    / sell 5310 and the Live bar shows 5310), then mid / rate / value
+    / price / mmk, then buy as a last resort. Returns float or None."""
+    usd = _price_field(item, ("sell", "sell_price", "sell_rate", "ask",
+                              "kyattha_sell", "kyattha_mmk_sell",
+                              "mmk_sell"))
     if usd is None:
         usd = _price_field(item, ("mid", "rate", "value", "price", "mmk"))
     if usd is None:
-        usd = _price_field(item, ("sell", "sell_price", "sell_rate", "ask",
-                                  "kyattha_sell", "kyattha_mmk_sell",
-                                  "mmk_sell"))
+        usd = _price_field(item, ("buy", "buy_price", "buy_rate", "bid",
+                                  "kyattha_buy", "kyattha_mmk_buy", "mmk_buy"))
     return usd
 
 
@@ -1371,7 +1406,12 @@ def extract_prices(root):
         # every shape v1.3 tried. Search more container keys (also at
         # the root level, not only under data), match codes loosely
         # ("US Dollar", "USDMMK"), and accept a USD item/dict/list
-        # under a USD-named flat key. ---
+        # under a USD-named flat key.
+        # v1.3.3: the Dec 1 16:00 log settled it — currencies is a list
+        # of {series: {code}, quote: {buy, sell}} items; _price_item_code
+        # now reads series.code, so _pick_currency_item finds "usd" and
+        # _usd_from_item returns the SELL price. The broad fallbacks
+        # below stay for other layouts. ---
         usd_item = None
         for scope in (data, root):
             if not isinstance(scope, dict):
