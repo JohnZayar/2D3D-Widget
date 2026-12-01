@@ -26,6 +26,12 @@ import java.net.URL
  *   GET /api/slots?date=YYYY-MM-DD -> {"date": ..., "slots": {
  *                      "0930": {"set":..,"value":..,"2d":"26","capturedAt":"09:30:41"} | null,
  *                      "1201": ... | null, "1400": ... | null, "1630": ... | null}}
+ *                      v1.4.5: opening slots (0930/1400) may also carry
+ *                      "setlive_2d" (Internet), "modern_2d" (Modern),
+ *                      "tick_2d" and "source" ("setlive" once the SetLive
+ *                      override landed, absent while tick-only). The app
+ *                      shows Modern + Internet kalock-style for those two
+ *                      slots; closing slots never carry these fields.
  *   GET /api/3d    -> {"history": [{"date": "2026-11-16",
  *                      "firstPrize": "645654", "last3": "654"}]} (newest first)
  *   GET /api/health -> {"ok": true}
@@ -39,7 +45,21 @@ object ServerApi {
 
     data class ServerLive(val set: Double, val value: Double, val date: String, val time: String)
 
-    data class ServerSlot(val set: Double, val value: Double, val twoD: String?, val capturedAt: String)
+    data class ServerSlot(
+        val set: Double,
+        val value: Double,
+        val twoD: String?,
+        val capturedAt: String,
+        // v1.4.5: SetLive opening-slot numbers (server v1.2 records them on
+        // the slot when its poll confirms internet_*): modern2d is Modern,
+        // setlive2d is Internet, source is "setlive" once overridden and
+        // absent while tick-only. Null on closing slots and before any
+        // SetLive poll. No TW — TW is the Taiwan SET number from a
+        // different site; SetLive has no TW field (Po, Dec 1 13:27).
+        val modern2d: String? = null,
+        val setlive2d: String? = null,
+        val source: String? = null
+    )
 
     /** GET /api/live — null when the server has no numbers yet or any step fails. */
     suspend fun fetchLive(): ServerLive? = withContext(Dispatchers.IO) {
@@ -76,7 +96,10 @@ object ServerApi {
                     set = set,
                     value = value,
                     twoD = o.optString("2d").takeIf { it.isNotBlank() },
-                    capturedAt = o.optString("capturedAt")
+                    capturedAt = o.optString("capturedAt"),
+                    modern2d = o.optString("modern_2d").takeIf { it.isNotBlank() },
+                    setlive2d = o.optString("setlive_2d").takeIf { it.isNotBlank() },
+                    source = o.optString("source").takeIf { it.isNotBlank() }
                 )
             }
             out
