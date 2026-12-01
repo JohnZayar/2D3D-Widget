@@ -1,4 +1,4 @@
-# my2d-server v1.3.0 — Myanmar 2D server fetcher (for app v1.4.6+)
+# my2d-server v1.3.1 — Myanmar 2D server fetcher (for app v1.4.7+)
 
 Server-side fetcher for the Myanmar 2D app. It runs on Outline-1 and does
 the fetching the phone used to do, on a fixed schedule:
@@ -12,6 +12,14 @@ the fetching the phone used to do, on a fixed schedule:
   GLO-backed) on draw days, with the GLO scrape kept only as a
   16:00 fallback; gold + USD prices from SetLive (`/market-prices`,
   3x/day) for the app's Live bar
+- **v1.3.1:** the Free plan delays the WHOLE `/twod-result-live`
+  answer ~15 min, so the live poll cap is 20 min (the values only
+  appear at ~slot+18min), and a missed opening slot is recovered
+  from `/twod-results` history (retries at slot+12/+20/+45min plus
+  an hourly sweep; never overwrites; source `"setlive-history"`).
+  The USD/grade prices parsing is hardened (the first live fetch
+  parsed gold but `usd_mmk` and `grade` came back null) and every
+  prices fetch logs the response shape for the next deploy.
 
 The app reads from it when opened — no background service, no
 notification, nothing missed, and it opens on plain mobile data (no VPN).
@@ -26,13 +34,16 @@ Python standard library ONLY — no pip packages to install.
 
 ## API
 
-- `GET /api/health` → `{"ok": true, "version": "1.3.0", "time": "..."}`
+- `GET /api/health` → `{"ok": true, "version": "1.3.1", "time": "..."}`
 - `GET /api/live` → `{"set": 1467.12, "value": 54916.64, "updatedAt": "2026-11-30 14:19:30", "date": "2026-11-30"}`
 - `GET /api/slots?date=YYYY-MM-DD` → `{"date": "...", "slots": {"0930": {...}|null, "1201": ..., "1400": ..., "1630": ...}}`
   An opening slot overridden by SetLive carries extra fields:
   `"tick_2d"` (what the SET ticks gave), `"setlive_2d"`,
-  `"modern_2d"`, `"source": "setlive"`, `"setliveAt"`. The app reads
-  `"2d"` as before; the extra fields are ignored by it.
+  `"modern_2d"`, `"source": "setlive"`, `"setliveAt"`. A slot
+  recovered from history (v1.3.1) instead carries `"source":
+  "setlive-history"`, `"backfilled": true`, and `set`/`value`/`tick_2d`
+  are `null` (no tick). The app reads `"2d"` as before; the extra
+  fields are ignored by it.
 - `GET /api/3d` → `{"history": [{"date": "2026-11-16", "firstPrize": "645654", "last3": "654"}], "liveBarThai": "645654"}` (newest first). `liveBarThai` is the first prize the Live bar may show right now — `null` on a draw day (1st/16th) until today's result is actually stored, so the bar never shows the previous draw's number on a draw-day morning (Po, Dec 1); on non-draw days it is the newest stored draw.
 - `GET /api/prices` → `{"date": "2026-12-01", "gold": {"grade": "16peye", "kyattha_mmk_buy": 7650000, "kyattha_mmk_sell": 7700000}, "usd_mmk": 5420, "updatedAt": "2026-12-01 12:00:41"}` — gold is MMK per kyattha (16 Pe Ye preferred); values are `null` until the first successful fetch, and the last cached values are served when a fetch fails.
 
@@ -66,10 +77,56 @@ slot retries at most once an hour. Lucky Number is NOT fetched — its
 API (`/number-insights/2d/lucky`) needs the Plus plan ($15/month),
 which Po has not approved (Dec 1: gold + dollar first, Lucky later).
 
-Credit budget (Free plan: 500 credits/month, 3 req/min): 2D polls
-~200–260/mo + 3D drawing polls ~48/mo worst + prices ~90/mo =
-~350–400/mo. One shared monthly counter (all SetLive calls) with a
-warning logged at 400. The server never uses the SSE live stream.
+Credit budget (Free plan: 500 credits/month, 3 req/min): the live 2D
+polls dominate — the Free answer is a 15-min-delayed snapshot, so the
+values only appear at ~slot+18min and the 60s poll runs ~19 times per
+slot: ~38/trading day, ~830/mo. 3D drawing polls ~48/mo worst, prices
+~90/mo, history backfill ~0 on a normal day. Total ~950/mo worst —
+MORE than the Free 500, so the counter will warn at 400 and calls may
+be rejected late in the month. Mitigations (Po's call, NOT
+implemented): Starter $5/mo (10,000 credits + realtime, so polls drop
+to ~4–6/slot), or poll only from slot+15min on Free (the delay
+guarantees nothing earlier — ~6 polls/slot, ~260/mo). One shared
+monthly counter (all SetLive calls) with a warning logged at 400. The
+server never uses the SSE live stream.
+
+## History backfill (v1.3.1)
+
+A missed opening slot (e.g. Dec 1 09:30, lost before v1.1 was
+deployed) is recovered from `GET /twod-results` (60-day history, same
+`internet_*`/`modern_*` fields per day). The backfill runs at
+slot+12min, slot+20min and slot+45min (one call covers both slots),
+plus an hourly sweep while a slot is still fillable, plus once at
+startup — but ONLY when a slot actually needs filling, so a normal day
+costs zero extra calls. It never overwrites an existing record
+(first-capture-wins) and fills only a slot whose live window has
+closed AND whose history value is a real two-digit number (not
+`"--"`). Filled records carry `"source": "setlive-history"` and
+`"backfilled": true` with `set`/`value`/`tick_2d` null. The history
+endpoint is delayed the same ~15 min (verified live Dec 1 14:08:
+`internet_200`/`modern_200` still `"--"`), which is why the slot+20min
+retry is the one that usually catches the values. A 401/403 on
+`/twod-results` disables ONLY the backfill. The app needs v1.4.7 to
+display a backfilled slot (its `fetchSlots` used to skip any slot
+with null set/value).
+
+## Market prices parsing (v1.3.1)
+
+The first live `/market-prices` fetch (Dec 1 14:18) parsed gold (buy
+10,170,000 / sell 10,270,000 MMK per kyattha) but `usd_mmk` and `grade`
+came back null — the currencies layout differs from the docs. The
+parser now tries every plausible layout: currencies as a code-keyed
+dict (`{"USD": 5420}` / `{"USD": {"rate": 5420}}`), a list of items
+(`code` / `currency_code` / `name` = "US Dollar" / "USDMMK"), a
+single-item dict, a flat `USD` key (number, dict or list), more
+container keys (`fx`, `forex`, `exchange`, ...), rates as
+comma-strings, and a `mmk` rate field. The grade is read from
+`code`/`name`/`grade`/`purity`/`type`/`label`/`title`/`karat` (or a
+bare 15/16 number → `"16 Pe Ye"`), plus a sibling `gold_grade` field.
+Every prices fetch also logs one debug line with the response's
+top-level keys, the gold item's keys, and the first 400 chars of the
+currencies fragment — read it with `pm2 logs my2d-server` if USD or
+the grade still miss after a deploy.
 
 ## SetLive opening-slot numbers (v1.2)
 
@@ -84,22 +141,28 @@ tick-based capture can ever reproduce them.
 
 What v1.2 does: for the two OPENING slots only (09:30 / 14:00) the
 server polls `GET /twod-result-live` once a minute inside
-[slot, slot+12min] and lets the SetLive **internet** value override the
-slot's displayed `2d` (the app shows the Internet variant, per the
-Nov 30 decision; the Modern value is stored as `modern_2d`). The
-tick-captured set/value stay in the record. A value is accepted when it
-is present and (when the answer carries a round_status for the slot)
-that status is `confirmed` or `corrected`. If SetLive yields nothing by
-slot+12min, the tick capture stands. Closing slots (12:01 / 16:30) are
-tick based; 3D is SetLive based (see above).
+[slot, slot+20min] (v1.3.1: was 12min — see below) and lets the SetLive
+**internet** value override the slot's displayed `2d` (the app shows
+the Internet variant, per the Nov 30 decision; the Modern value is
+stored as `modern_2d`). The tick-captured set/value stay in the
+record. A value is accepted when it is present and (when the answer
+carries a round_status for the slot) that status is `confirmed` or
+`corrected`. If SetLive yields nothing by slot+20min, the tick capture
+stands — and the history backfill (above) recovers the slot later.
+Closing slots (12:01 / 16:30) are tick based; 3D is SetLive based
+(see above).
 
-OPEN RISK — Free plan "Live 2D 15 minutes delayed": it is not known
-whether the delay also applies to the STORED modern/internet slot
-results. If it does, a 14:00 number may appear ~15 min after the slot
-(later than kalock's ~6 min) but still matching — and the 12-minute
-poll cap would miss it entirely. If the 14:00 test shows the value
-arriving late, raise `SETLIVE_POLL_CAP_MINUTES` in server.py (and
-consider Starter, $5/month, realtime, 10,000 credits).
+CONFIRMED (Dec 1 14:06, pm2 log) — Free plan "Live 2D 15 minutes
+delayed" applies to the WHOLE `/twod-result-live` answer: every poll
+logs "answer states delay 15", then "no internet value yet". Kalock
+showed the 2:00 numbers at 14:03, but our polls at 14:04/14:05/14:06
+still saw nothing. The values are manually entered ~slot+3min, so on
+a 15-min-delayed snapshot they only become visible at ~slot+18min —
+which is why the cap is 20 min and why the backfill exists. The long
+tail costs ~19 polls per slot (~830/mo for the 2D polls alone — see
+the credit budget above); Starter ($5/month, realtime, 10,000
+credits) or polling only from slot+15min is the follow-up decision
+(Po's call).
 
 ### Install the API key (Termius, host Outline-1)
 
@@ -129,7 +192,7 @@ disabled: HTTP 401 ...` once and stops polling until restart.
 1. DNS (step 1) — so the name exists by the time we test it
 2. Server files + pm2 start (steps 2–3)
 3. Tunnel rule (step 4) — so the name reaches the server
-4. Verify (step 5) — then install app v1.4.4
+4. Verify (step 5) — then install app v1.4.7
 
 ## Step 1 — Cloudflare DNS (on the Cloudflare website, 23ledger.com zone)
 
@@ -143,10 +206,10 @@ Add one record, exactly like the existing `api.23ledger.com` one:
 
 ## Step 2 — Upload + unzip (Termius, host Outline-1)
 
-SFTP-upload `my2d-server-v1.3.zip` into `/tmp`
+SFTP-upload `my2d-server-v1.3.1.zip` into `/tmp`
 (Termius may rename it to a UUID name — that is fine).
 **If the file lands in /root instead of /tmp** (the SFTP file browser
-sometimes defaults there), unzip from `/root/my2d-server-v1.3.zip`
+sometimes defaults there), unzip from `/root/my2d-server-v1.3.1.zip`
 instead — see the note below.
 
 Then in the terminal, one command at a time:
@@ -168,10 +231,10 @@ Then check the version (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.0", "time": "..."}`. If it
+Expected: `{"ok": true, "version": "1.3.1", "time": "..."}`. If it
 still says `1.1.0`, the OLD zip was unzipped (check where the new zip
 actually landed with `ls -l /root/*.zip /tmp/*.zip` and unzip the
-`my2d-server-v1.3.zip` file directly).
+`my2d-server-v1.3.1.zip` file directly).
 
 ## Step 3 — Start it with pm2 (Termius, host Outline-1)
 
@@ -187,7 +250,7 @@ Check it answers (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.0", "time": "..."}`
+Expected: `{"ok": true, "version": "1.3.1", "time": "..."}`
 
 Check the live data too (separate command):
 

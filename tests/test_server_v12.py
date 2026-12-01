@@ -212,7 +212,7 @@ class SchedulerSetliveTests(unittest.TestCase):
         for name in ("now_yangon", "fetch_live_set_index",
                      "fetch_set_or_th_direct", "fetch_and_freeze",
                      "fetch_setlive", "fetch_setlive_3d",
-                     "fetch_setlive_prices"):
+                     "fetch_setlive_prices", "fetch_setlive_history"):
             self._orig[name] = getattr(srv, name)
         srv.fetch_and_freeze = lambda state, now: None  # no GLO network
         srv.fetch_set_or_th_direct = lambda url: None    # set.or.th blocked
@@ -220,11 +220,18 @@ class SchedulerSetliveTests(unittest.TestCase):
         # would otherwise disable SetLive mid-test via the shared flag).
         srv.fetch_setlive_3d = lambda key, timeout=10: ({"data": {}}, None, 200)
         srv.fetch_setlive_prices = lambda key, timeout=10: ({"data": {}}, None, 200)
+        # v1.3.1: the history backfill must not hit the network either.
+        self.history_calls = []
+        srv.fetch_setlive_history = self._fake_history
         self.setlive_calls = []
         self.setlive_payload = {"data": {"internet_930": "79", "modern_930": "96",
                                          "internet_200": "42", "modern_200": "18"}}
         srv.fetch_setlive = self._fake_setlive
         srv.fetch_live_set_index = lambda: ((1470.80, 4109.24), "settrade")
+
+    def _fake_history(self, key, timeout=10):
+        self.history_calls.append(key)
+        return ({"data": []}, None, 200)
 
     def _fake_setlive(self, key, timeout=10):
         self.setlive_calls.append(key)
@@ -264,9 +271,10 @@ class SchedulerSetliveTests(unittest.TestCase):
         self.assertEqual(sched.state["setlive"]["calls"], 2)
 
     def test_no_polling_outside_slot_windows(self):
-        # 09:29 (before the slot) and 10:30 (after slot+12min) must not poll.
+        # 09:29 (before the slot) and 10:30 / 14:21 (after slot+20min,
+        # v1.3.1 cap) must not poll.
         for when in (dt(2026, 12, 1, 9, 29, 0), dt(2026, 12, 1, 10, 30, 0),
-                     dt(2026, 12, 1, 13, 59, 0), dt(2026, 12, 1, 14, 13, 0),
+                     dt(2026, 12, 1, 13, 59, 0), dt(2026, 12, 1, 14, 21, 0),
                      dt(2026, 12, 1, 12, 5, 0)):
             sched = self._sched(when)
             sched.cycle()

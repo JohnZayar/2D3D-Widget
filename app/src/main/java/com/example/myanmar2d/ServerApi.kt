@@ -32,6 +32,14 @@ import java.net.URL
  *                      override landed, absent while tick-only). The app
  *                      shows Modern + Internet kalock-style for those two
  *                      slots; closing slots never carry these fields.
+ *                      v1.4.7: set/value may be null ONLY for a
+ *                      history-backfilled opening slot (server v1.3.1,
+ *                      source "setlive-history"): it carries the SetLive
+ *                      numbers but no tick. Such a slot must still be
+ *                      included when it has modern_2d or setlive_2d;
+ *                      anything else without set/value is skipped. The
+ *                      displayed Internet number is setlive_2d when
+ *                      source is "setlive" or "setlive-history".
  *   GET /api/3d    -> {"history": [{"date": "2026-11-16",
  *                      "firstPrize": "645654", "last3": "654"}],
  *                      "liveBarThai": "645654"} (newest first)
@@ -62,8 +70,8 @@ object ServerApi {
     data class ServerLive(val set: Double, val value: Double, val date: String, val time: String)
 
     data class ServerSlot(
-        val set: Double,
-        val value: Double,
+        val set: Double?,
+        val value: Double?,
         val twoD: String?,
         val capturedAt: String,
         // v1.4.5: SetLive opening-slot numbers (server v1.2 records them on
@@ -72,6 +80,8 @@ object ServerApi {
         // absent while tick-only. Null on closing slots and before any
         // SetLive poll. No TW — TW is the Taiwan SET number from a
         // different site; SetLive has no TW field (Po, Dec 1 13:27).
+        // v1.4.7: set/value are nullable — a history-backfilled slot
+        // (server v1.3.1, source "setlive-history") has no tick.
         val modern2d: String? = null,
         val setlive2d: String? = null,
         val source: String? = null
@@ -104,17 +114,24 @@ object ServerApi {
             val out = mutableMapOf<String, ServerSlot>()
             for (key in listOf("0930", "1201", "1400", "1630")) {
                 val o = slotsObj.optJSONObject(key) ?: continue
-                if (o.isNull("set") || o.isNull("value")) continue
-                val set = o.optDouble("set", Double.NaN)
-                val value = o.optDouble("value", Double.NaN)
-                if (set.isNaN() || value.isNaN()) continue
+                val set = if (o.isNull("set")) null
+                    else o.optDouble("set", Double.NaN).takeIf { !it.isNaN() }
+                val value = if (o.isNull("value")) null
+                    else o.optDouble("value", Double.NaN).takeIf { !it.isNaN() }
+                val modern2d = o.optString("modern_2d").takeIf { it.isNotBlank() }
+                val setlive2d = o.optString("setlive_2d").takeIf { it.isNotBlank() }
+                // v1.4.7: a history-backfilled opening slot (server
+                // v1.3.1) has no tick (set/value null) but carries the
+                // SetLive numbers — include it; otherwise a tickless
+                // slot is skipped as before.
+                if ((set == null || value == null) && setlive2d == null && modern2d == null) continue
                 out[key] = ServerSlot(
                     set = set,
                     value = value,
                     twoD = o.optString("2d").takeIf { it.isNotBlank() },
                     capturedAt = o.optString("capturedAt"),
-                    modern2d = o.optString("modern_2d").takeIf { it.isNotBlank() },
-                    setlive2d = o.optString("setlive_2d").takeIf { it.isNotBlank() },
+                    modern2d = modern2d,
+                    setlive2d = setlive2d,
                     source = o.optString("source").takeIf { it.isNotBlank() }
                 )
             }

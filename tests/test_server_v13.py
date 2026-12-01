@@ -337,7 +337,7 @@ class Scheduler3DTests(unittest.TestCase):
         for name in ("now_yangon", "fetch_live_set_index",
                      "fetch_set_or_th_direct", "fetch_and_freeze",
                      "fetch_setlive", "fetch_setlive_3d",
-                     "fetch_setlive_prices"):
+                     "fetch_setlive_prices", "fetch_setlive_history"):
             self._orig[name] = getattr(srv, name)
         srv.fetch_set_or_th_direct = lambda url: None
         srv.fetch_live_set_index = lambda: ((1470.80, 4109.24), "settrade")
@@ -347,6 +347,9 @@ class Scheduler3DTests(unittest.TestCase):
         self.prices_calls = []
         self.three_d_payload = drawing_payload()
         self.prices_payload = PricesParsingTests.LAYOUT_A
+        # v1.3.1: the history backfill must not hit the network either.
+        self.history_calls = []
+        srv.fetch_setlive_history = self._fake_history
         srv.fetch_and_freeze = self._fake_glo
         srv.fetch_setlive_3d = self._fake_3d
         srv.fetch_setlive_prices = self._fake_prices
@@ -358,6 +361,10 @@ class Scheduler3DTests(unittest.TestCase):
     def _fake_3d(self, key, timeout=10):
         self.three_d_calls.append(key)
         return (self.three_d_payload, None, 200)
+
+    def _fake_history(self, key, timeout=10):
+        self.history_calls.append(key)
+        return ({"data": []}, None, 200)
 
     def _fake_prices(self, key, timeout=10):
         self.prices_calls.append(key)
@@ -525,13 +532,16 @@ class Scheduler3DTests(unittest.TestCase):
     def test_shared_credit_counter_counts_3d_and_prices(self):
         sched = self._sched(dt(2026, 12, 1, 14, 35))
         sched.cycle()
-        # 1 x 3D poll (drawing, no result yet) + 1 x prices (0800 slot due).
-        self.assertEqual(sched.state["setlive"]["calls"], 2)
+        # 1 x 3D poll (drawing, no result yet) + 1 x prices (0800 slot
+        # due) + 1 x history backfill (both opening slots are null at
+        # 14:35 — past the tick grace and the live window).
+        self.assertEqual(sched.state["setlive"]["calls"], 3)
         srv.now_yangon = lambda: dt(2026, 12, 1, 16, 0)
         sched.setlive_3d_last_poll = time.time() - 301
         sched.cycle()
-        # 16:00 is past the cutoff -> GLO fallback, no 3D call; prices 1200 slot -> 1 call.
-        self.assertEqual(sched.state["setlive"]["calls"], 3)
+        # 16:00 is past the cutoff -> GLO fallback, no 3D call; prices
+        # 1200 slot -> 1 call; history backfill @45 retry -> 1 call.
+        self.assertEqual(sched.state["setlive"]["calls"], 5)
 
 
 class LiveBarThaiTests(unittest.TestCase):
@@ -597,11 +607,13 @@ class AuthIsolationTests(unittest.TestCase):
         for name in ("now_yangon", "fetch_live_set_index",
                      "fetch_set_or_th_direct", "fetch_and_freeze",
                      "fetch_setlive", "fetch_setlive_3d",
-                     "fetch_setlive_prices"):
+                     "fetch_setlive_prices", "fetch_setlive_history"):
             self._orig[name] = getattr(srv, name)
         srv.fetch_set_or_th_direct = lambda url: None
         srv.fetch_live_set_index = lambda: ((1470.80, 4109.24), "settrade")
         srv.fetch_and_freeze = lambda state, now: None
+        # v1.3.1: the history backfill must not hit the network either.
+        srv.fetch_setlive_history = lambda key, timeout=10: ({"data": []}, None, 200)
         srv.fetch_setlive = lambda key, timeout=10: (
             {"data": {"internet_930": "79", "modern_930": "96"}}, None, 200)
         srv.fetch_setlive_3d = lambda key, timeout=10: (None, "HTTP 401", 401)

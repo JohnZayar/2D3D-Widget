@@ -500,8 +500,11 @@ private fun TopBar(
 }
 
 private data class CapturedSlot(
-    val set: Double,
-    val value: Double,
+    // v1.4.7: nullable — a history-backfilled opening slot (server
+    // v1.3.1, source "setlive-history") has no tick (set/value null)
+    // and is displayed from its SetLive numbers instead.
+    val set: Double?,
+    val value: Double?,
     val date: String,
     val capturedAt: String,
     // v1.4.4: the server's own "2d" for this slot. When set (server sync),
@@ -512,14 +515,16 @@ private data class CapturedSlot(
     // v1.4.5: kalock-style opening-slot numbers (server v1.2 / SetLive).
     // modern2d = SetLive modern_* ("--" in the UI until the server's
     // SetLive poll records it). internet2d = SetLive internet_* once
-    // source == "setlive"; null otherwise, so the UI falls back to the
-    // slot's own 2d (the tick capture) until the override arrives. Local
-    // captures pass null for both. No TW — TW is the Taiwan SET number
-    // from a different site; SetLive has no TW field (Po, Dec 1 13:27).
+    // source == "setlive" (v1.4.7: or "setlive-history"); null otherwise,
+    // so the UI falls back to the slot's own 2d (the tick capture) until
+    // the override arrives. Local captures pass null for both. No TW —
+    // TW is the Taiwan SET number from a different site; SetLive has no
+    // TW field (Po, Dec 1 13:27).
     val modern2d: String? = null,
     val internet2d: String? = null
 ) {
-    val twoD: String get() = twoDOverride ?: calculate2D(set, value)
+    val twoD: String get() = twoDOverride
+        ?: if (set != null && value != null) calculate2D(set, value) else "--"
     /** What the opening-slot card shows as Modern ("--" when unknown). */
     val modernText: String get() = modern2d ?: "--"
     /** What the opening-slot card shows as Internet (tick 2d until SetLive overrides). */
@@ -689,19 +694,26 @@ private fun HomeScreen(
             try {
                 val today = dateFmt.format(NetworkTime.now().time)
                 ServerApi.fetchSlots(today)?.forEach { (slotKey, serverSlot) ->
-                    HistoryStore.recordSlotForce(
-                        context, today, slotKey,
-                        serverSlot.set, serverSlot.value, serverSlot.capturedAt
-                    )
+                    // v1.4.7: a history-backfilled slot (server v1.3.1)
+                    // has no tick, so there is nothing to persist to the
+                    // local tick store — the 30 s server sync keeps the
+                    // UI correct. Persist only real tick records.
+                    if (serverSlot.set != null && serverSlot.value != null) {
+                        HistoryStore.recordSlotForce(
+                            context, today, slotKey,
+                            serverSlot.set, serverSlot.value, serverSlot.capturedAt
+                        )
+                    }
                     val slot = CapturedSlot(
                         serverSlot.set, serverSlot.value, today, serverSlot.capturedAt,
                         twoDOverride = serverSlot.twoD,
                         // v1.4.5: Modern + Internet for the opening slots.
-                        // Internet is the SetLive value only once the
-                        // server says source == "setlive"; while tick-only
-                        // it stays null and the card shows the tick 2d.
+                        // Internet is the SetLive value once the server
+                        // says source == "setlive" (v1.4.7: or
+                        // "setlive-history"); while tick-only it stays
+                        // null and the card shows the tick 2d.
                         modern2d = serverSlot.modern2d,
-                        internet2d = if (serverSlot.source == "setlive") serverSlot.setlive2d else null
+                        internet2d = if (serverSlot.source == "setlive" || serverSlot.source == "setlive-history") serverSlot.setlive2d else null
                     )
                     when (slotKey) {
                         HistoryStore.SLOT_0930 -> slot0930 = slot
@@ -1027,8 +1039,8 @@ private fun SlotCard(
                 }
 
                 Row(rowModifier, horizontalArrangement = Arrangement.SpaceBetween) {
-                    val setText = slot?.let { "%.2f".format(it.set) } ?: (if (useLive) live?.let { "%.2f".format(it.set) } else null) ?: "--"
-                    val valueText = slot?.let { "%,.2f".format(it.value) } ?: (if (useLive) live?.let { "%,.2f".format(it.value) } else null) ?: "--"
+                    val setText = slot?.set?.let { "%.2f".format(it) } ?: (if (useLive) live?.let { "%.2f".format(it.set) } else null) ?: "--"
+                    val valueText = slot?.value?.let { "%,.2f".format(it) } ?: (if (useLive) live?.let { "%,.2f".format(it.value) } else null) ?: "--"
                     LabeledValue("SET", setText)
                     LabeledValue("Value", valueText)
                     LabeledValue("2D", twoDText, valueColor = Color(0xFFFFEB3B), big = true)

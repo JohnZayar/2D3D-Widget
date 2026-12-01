@@ -61,10 +61,42 @@ GloRepository, v1.4.2):
   - Prices (v1.3): SetLive /market-prices fetched 3x/day (08:00, 12:00,
     16:00 Yangon — prices move slowly), cached in state.json, served
     from /api/prices. A failed fetch keeps the last cached values.
+  - v1.3.1: the Free plan delays the WHOLE /twod-result-live answer
+    ~15 min (confirmed Dec 1 14:06 from the pm2 log: every poll says
+    "answer states delay 15", then "no internet value yet" — kalock
+    showed the 2:00 numbers at 14:03 but our polls at 14:04-14:06
+    still saw nothing). The values were manually entered ~slot+3min,
+    so on a 15-min-delayed snapshot they only become visible at
+    ~slot+18min. The live poll cap is therefore 20 min, and a missed
+    opening slot is recovered from /twod-results history (retries at
+    slot+12/+20/+45min plus an hourly sweep; never overwrites; source
+    "setlive-history"). /twod-results is delayed the same way (verified
+    live Dec 1 14:08: internet_200/modern_200 still "--"), which is why
+    the slot+20min retry is the one that usually catches the values.
 
-Credit budget (Free plan, 500/month, 3 req/min): 2D opening-slot polls
-~200-260/mo + 3D drawing polls ~48/mo worst + prices ~90/mo =
-~350-400/mo. One shared monthly counter with a warning at 400.
+    Prices (v1.3.1): the first live /market-prices fetch (Dec 1 14:18)
+    parsed gold (buy 10,170,000 / sell 10,270,000) but usd_mmk and
+    grade came back null — the currencies layout differs from the
+    docs. The parser now tries every plausible layout (code-keyed
+    dict, items list with code/currency_code/name, single-item dict,
+    flat USD key, more container keys, comma-strings, "mmk" rate)
+    and the grade from code/name/grade/purity/type/label/title/karat
+    or a sibling gold_grade field. Every prices fetch logs one debug
+    line with the response's top-level keys, the gold item's keys,
+    and the first 400 chars of the currencies fragment.
+
+Credit budget (Free plan, 500/month, 3 req/min): the live 2D polls
+dominate — the Free answer is a 15-min-delayed snapshot, so the values
+only appear at ~slot+18min and the 60s poll runs ~19 times per slot:
+~38/trading day, ~830/mo. 3D drawing polls ~48/mo worst, prices
+~90/mo, history backfill ~0 on a normal day (a few per missed slot).
+Total ~950/mo worst — MORE than the Free 500. The shared monthly
+counter warns at 400; if SetLive enforces the allowance, calls may be
+rejected late in the month and overrides stop working. Mitigations
+(Po's call, NOT implemented): Starter $5/mo (10,000 credits +
+realtime, so polls drop to ~4-6/slot), or poll only from slot+15min
+on Free (the delay guarantees nothing earlier — ~6 polls/slot,
+~260/mo, total ~400/mo).
 
 Run:  python3 server.py --port 8091 --state /root/my2d-server/state.json
 Logs go to stdout (pm2 captures them).
@@ -85,7 +117,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -367,18 +399,24 @@ def fetch_live_set_index_fresh(live_data=None, live_source=None):
 # at 400 calls in the month. Never poll outside slot windows; never use
 # the SSE live stream (1 credit per active minute).
 #
-# OPEN RISK (Free plan): "Live 2D 15 minutes delayed". It is not known
-# whether the delay also applies to the STORED modern/internet slot
-# results. If it does, our 14:00 number may appear ~15 min after the
-# slot (later than kalock's ~6 min) but still matching — and the 12-min
-# poll cap would miss it entirely. Watch the 14:00 test: if the value
-# arrives late, raise SETLIVE_POLL_CAP_MINUTES (and consider Starter,
-# $5/mo, realtime, 10,000 credits).
+# CONFIRMED (Dec 1 14:06, pm2 log): the Free plan's "Live 2D 15 minutes
+# delayed" applies to the WHOLE /twod-result-live answer — every poll
+# logs "answer states delay 15", then "no internet value yet". Kalock
+# showed the 2:00 numbers at 14:03, but our polls at 14:04/14:05/14:06
+# still saw nothing. The values are manually entered ~slot+3min, so on
+# a 15-min-delayed snapshot they only become visible at ~slot+18min.
+# The cap is therefore 20 min (v1.3.1): the poll keeps running when the
+# values appear, and the history backfill (below) recovers any slot the
+# poll still misses. Credit cost of the long tail: ~19 polls per slot,
+# ~38/trading day, ~830/mo for the 2D polls alone — see the credit
+# budget note in the module docstring; the Free 500 is NOT enough for
+# 60s polling to slot+20min, so Starter ($5/mo, realtime) or polling
+# only from slot+15min is the follow-up decision (Po's call).
 # ---------------------------------------------------------------------------
 SETLIVE_URL = "https://setlive.myanmarnode.com/api/v1/twod-result-live"
 SETLIVE_KEY_FILE = "/root/my2d-server/.setlive-key"
 SETLIVE_POLL_INTERVAL_SECONDS = 60
-SETLIVE_POLL_CAP_MINUTES = 12
+SETLIVE_POLL_CAP_MINUTES = 20
 SETLIVE_CREDIT_WARN_AT = 400
 SETLIVE_ACCEPT_STATUSES = ("confirmed", "corrected")
 
@@ -624,6 +662,124 @@ def note_setlive_call(state, now, purpose=None):
             % (bucket["calls"],
                " (latest: %s)" % purpose if purpose else ""))
     return bucket["calls"]
+
+
+# ---------------------------------------------------------------------------
+# SetLive history backfill (v1.3.1) — recover a missed opening slot from
+# /twod-results (the history endpoint carries the same internet_*/
+# modern_* fields per day).
+#
+# VERIFIED live (Dec 1 13:25, curl from Outline-1):
+#   GET /twod-results?per_page=1 -> {"result": 1, "message": "success",
+#     "data": [{"result_set_1100": "1,465.14", ...,
+#               "result_1200": "88", "internet_930": "79",
+#               "modern_930": "96", "internet_200": "--",
+#               "modern_200": "--", "is_close_day": false,
+#               "date": "2026-12-01"}],
+#     "meta": {"total": 42, "history_window_days": 60, ...}}
+# NOTE (Dec 1 14:08, verified live): /twod-results is delayed the same
+# way — internet_200/modern_200 were still "--" at 14:08. The values
+# become visible at ~slot+18min, which is why the retry at slot+20min
+# is the one that usually catches them.
+#
+# Schedule: retry at slot+12min, slot+20min and slot+45min (one history
+# call covers both opening slots), plus an hourly sweep while a slot is
+# still fillable, plus once at startup (the first cycle after a restart
+# is due when a slot needs filling). A run happens ONLY when a slot
+# actually needs filling, so a normal day costs ZERO extra calls.
+# Rules: NEVER overwrite an existing record (first-capture-wins); fill
+# ONLY a slot whose live window has closed (slot+12min) AND whose
+# history value is a real two-digit number (not "--"). A 401/403 on the
+# history endpoint disables ONLY the backfill (per-feature isolation,
+# like 3D/prices). The slot+12min retry runs while the live poll (cap
+# 20min) is still active, but it only fills null slots, so it cannot
+# clobber the live override — and the live poll can still correct a
+# backfilled record if its value differs.
+# ---------------------------------------------------------------------------
+SETLIVE_HISTORY_URL = "https://setlive.myanmarnode.com/api/v1/twod-results?per_page=7"
+SETLIVE_HISTORY_RETRY_OFFSETS_MINUTES = (12, 20, 45)
+SETLIVE_HISTORY_INTERVAL_SECONDS = 3600
+SETLIVE_HISTORY_MIN_AGE_MINUTES = 12
+
+
+def fetch_setlive_history(key, timeout=10):
+    """GET /twod-results (history). Returns (parsed_json_or_None,
+    error_or_None, http_code). Never raises; never logs the key."""
+    return fetch_setlive_json(SETLIVE_HISTORY_URL, key, timeout=timeout)
+
+
+def _history_row_date(row):
+    """The date string of a /twod-results row, or None."""
+    if not isinstance(row, dict):
+        return None
+    for key in ("date", "result_date", "day"):
+        v = row.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return None
+
+
+def extract_setlive_history(root, date):
+    """Pull the modern/internet values for both opening slots out of a
+    /twod-results response, for the given date ONLY. Returns
+    {"0930": {"internet", "modern"}, "1400": {...}} with missing pieces
+    as None. A row whose date is not `date` is never used — a wrong-day
+    row must not fill today's slots. Reuses extract_setlive_slot (same
+    flat internet_*/modern_* keys) on the matched row. Never raises."""
+    out = {"0930": {"internet": None, "modern": None},
+           "1400": {"internet": None, "modern": None}}
+    try:
+        data = root.get("data") if isinstance(root, dict) else None
+        row = None
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and _history_row_date(item) == date:
+                    row = item
+                    break
+        elif isinstance(data, dict):
+            d = _history_row_date(data)
+            if d is None or d == date:
+                row = data
+        elif isinstance(root, dict) and _history_row_date(root) == date:
+            row = root
+        if row is None:
+            return out
+        for key in ("0930", "1400"):
+            ext = extract_setlive_slot({"data": row}, key)
+            out[key]["internet"] = ext.get("internet")
+            out[key]["modern"] = ext.get("modern")
+    except Exception:
+        pass
+    return out
+
+
+def apply_setlive_history_fill(state, date, key, internet, modern, now):
+    """Fill a missed opening slot from the SetLive history. Creates the
+    record ONLY when the slot is still null — never overwrites an
+    existing record (first-capture-wins). The record carries no tick
+    (set/value null): the app shows the SetLive numbers via modern_2d /
+    setlive_2d and falls back to the slot's own 2d for Internet.
+    source is "setlive-history" (the app v1.4.7 accepts it for display)
+    with a "backfilled" flag for debugging. Returns True when a record
+    was created."""
+    if internet is None:
+        return False
+    day_slots = state.setdefault("slots", {}).setdefault(date, {})
+    if day_slots.get(key) is not None:
+        return False
+    day_slots[key] = {
+        "set": None,
+        "value": None,
+        "2d": internet,
+        "capturedAt": fmt_time(now),
+        "tick_2d": None,
+        "setlive_2d": internet,
+        "modern_2d": modern,
+        "source": "setlive-history",
+        "backfilled": True,
+        "setliveAt": fmt_time(now),
+    }
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -910,11 +1066,49 @@ def _price_field(item, keys):
     return None
 
 
+def _norm_code(value):
+    """Normalize an identifying code for comparison: lowercase, all
+    non-alphanumerics stripped ("US Dollar" -> "usdollar",
+    "USDMMK" -> "usdmmk", "16 Pe Ye" -> "16peye")."""
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in value.strip().lower() if ch.isalnum())
+
+
+def _looks_like_price_item(container):
+    """True when a dict is itself one price item (has price fields at
+    the top level), rather than a container of items keyed by code."""
+    if not isinstance(container, dict):
+        return False
+    return any(k in container for k in (
+        "buy", "sell", "rate", "mid", "price", "value", "bid", "ask",
+        "buy_price", "sell_price", "buy_rate", "sell_rate"))
+
+
+def _grade_label(value):
+    """A gold grade label from a string ("16 Pe Ye", "16ပဲရည်"), a
+    bare grade number (16 -> "16 Pe Ye"), or a nested label dict.
+    Returns the label string or None."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if float(value) == int(value) and int(value) in (15, 16):
+            return "%d Pe Ye" % int(value)
+    if isinstance(value, dict):
+        for k in ("name", "label", "code", "title"):
+            v = value.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return None
+
+
 def _price_item_code(item):
     """The identifying code/name of a price item, lowercased, or ''."""
     if not isinstance(item, dict):
         return ""
-    for key in ("code", "series_code", "series", "name", "grade", "currency"):
+    for key in ("code", "series_code", "series", "name", "grade", "currency",
+                "currency_code", "currencyCode", "symbol", "ccy", "from",
+                "key", "label", "title"):
         v = item.get(key)
         if isinstance(v, str) and v.strip():
             return v.strip().lower()
@@ -923,8 +1117,11 @@ def _price_item_code(item):
 
 def _pick_gold_item(container):
     """Pick the headline Myanmar gold item: 16 Pe Ye preferred, then any
-    other grade. container may be a list of items or a dict keyed by
-    grade code. Returns the item dict or None."""
+    other grade. container may be a list of items, a dict keyed by
+    grade code, or a single flat item dict {"buy": ..., "sell": ...}.
+    Returns the item dict or None."""
+    if isinstance(container, dict) and _looks_like_price_item(container):
+        return container
     items = []
     if isinstance(container, list):
         items = [i for i in container if isinstance(i, dict)]
@@ -951,9 +1148,14 @@ def _pick_gold_item(container):
 
 
 def _pick_currency_item(container, want="usd"):
-    """Pick one currency item by code from a list or a code-keyed dict."""
+    """Pick one currency item by code from a list, a code-keyed dict,
+    or a single flat item dict. Matching is normalized ("US Dollar",
+    "USDMMK" both match "usd"); exact matches win over substring
+    matches so "USD" beats "USDX" when both exist."""
     items = []
-    if isinstance(container, list):
+    if isinstance(container, dict) and _looks_like_price_item(container):
+        items = [container]
+    elif isinstance(container, list):
         items = [i for i in container if isinstance(i, dict)]
     elif isinstance(container, dict):
         nested = container.get("items")
@@ -967,10 +1169,63 @@ def _pick_currency_item(container, want="usd"):
                     items.append(merged)
                 elif isinstance(sub, (int, float, str)):
                     items.append({"code": code, "rate": sub})
+    want_n = _norm_code(want)
     for item in items:
-        if _price_item_code(item) == want:
+        if _norm_code(_price_item_code(item)) == want_n:
+            return item
+    for item in items:
+        code = _norm_code(_price_item_code(item))
+        if code and want_n in code:
             return item
     return None
+
+
+def _usd_from_item(item):
+    """The single USD/MMK quote from a currency item dict: buy first,
+    then mid / rate / value / price / mmk, then sell. Returns float
+    or None."""
+    usd = _price_field(item, ("buy", "buy_price", "buy_rate", "bid",
+                              "kyattha_buy", "kyattha_mmk_buy", "mmk_buy"))
+    if usd is None:
+        usd = _price_field(item, ("mid", "rate", "value", "price", "mmk"))
+    if usd is None:
+        usd = _price_field(item, ("sell", "sell_price", "sell_rate", "ask",
+                                  "kyattha_sell", "kyattha_mmk_sell",
+                                  "mmk_sell"))
+    return usd
+
+
+def _log_prices_shape(payload, slot):
+    """One debug line per prices fetch: the response's top-level keys,
+    the gold item's keys, and the first 400 chars of the currencies
+    fragment — so the next deploy reveals the exact /market-prices
+    shape if USD or the grade still miss. Never logs key material
+    (only structure + a short fragment). Never raises."""
+    try:
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            log("SetLive prices slot %s: response has no data dict" % slot)
+            return
+        top_keys = sorted(str(k) for k in data.keys())
+        gold_keys = None
+        for k in ("myanmar_gold", "gold", "myanmarGold"):
+            v = data.get(k)
+            if isinstance(v, dict):
+                gold_keys = sorted(str(x) for x in v.keys())
+                break
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                gold_keys = sorted(str(x) for x in v[0].keys())
+                break
+        cur = None
+        for k in ("currencies", "currency", "exchange_rates", "rates",
+                  "exchange", "fx", "forex", "currency_rates"):
+            if k in data:
+                cur = data[k]
+                break
+        log("SetLive prices slot %s: keys %s; gold keys %s; currencies: %.400s"
+            % (slot, top_keys, gold_keys, cur))
+    except Exception:
+        pass
 
 
 def extract_prices(root):
@@ -1005,47 +1260,89 @@ def extract_prices(root):
                 if gold_items:
                     gold_item = _pick_gold_item(gold_items)
         if gold_item is not None:
-            buy = _price_field(gold_item, ("buy", "buy_price", "buy_rate", "bid"))
-            sell = _price_field(gold_item, ("sell", "sell_price", "sell_rate", "ask"))
+            buy = _price_field(gold_item, ("buy", "buy_price", "buy_rate",
+                                           "bid", "kyattha_buy",
+                                           "kyattha_mmk_buy", "mmk_buy"))
+            sell = _price_field(gold_item, ("sell", "sell_price", "sell_rate",
+                                            "ask", "kyattha_sell",
+                                            "kyattha_mmk_sell", "mmk_sell"))
             if sell is None:
                 sell = _price_field(gold_item, ("price", "rate", "value", "mid"))
             if buy is None:
                 buy = _price_field(gold_item, ("price", "rate", "value", "mid"))
-            grade = gold_item.get("code") or gold_item.get("name") or gold_item.get("grade")
-            if not isinstance(grade, str) or not grade.strip():
-                grade = None
+            # Grade label (v1.3.1): the live Dec 1 fetch parsed the gold
+            # values but grade came back null — the label lives under a
+            # key we did not read. Try every plausible label key on the
+            # item, then a sibling field on the parent dict.
+            grade = None
+            for gk in ("code", "name", "grade", "purity", "type", "label",
+                       "title", "karat", "series", "series_code"):
+                grade = _grade_label(gold_item.get(gk))
+                if grade is not None:
+                    break
+            if grade is None:
+                for gk in ("gold_grade", "grade", "purity", "gold_purity"):
+                    grade = _grade_label(data.get(gk))
+                    if grade is not None:
+                        break
             if buy is not None or sell is not None:
                 out["gold"] = {"grade": grade, "buy": buy, "sell": sell}
 
-        # --- USD/MMK: currencies, currency, or a generic items list. ---
+        # --- USD/MMK (v1.3.1): the live Dec 1 fetch parsed gold but
+        # usd_mmk came back null, so the currencies layout differs from
+        # every shape v1.3 tried. Search more container keys (also at
+        # the root level, not only under data), match codes loosely
+        # ("US Dollar", "USDMMK"), and accept a USD item/dict/list
+        # under a USD-named flat key. ---
         usd_item = None
-        for key in ("currencies", "currency", "exchange_rates", "rates"):
-            if key in data:
-                usd_item = _pick_currency_item(data.get(key), "usd")
-                if usd_item is not None:
-                    break
+        for scope in (data, root):
+            if not isinstance(scope, dict):
+                continue
+            for key in ("currencies", "currency", "exchange_rates", "rates",
+                        "exchange", "fx", "forex", "currency_rates",
+                        "currencies_mmk", "usd_rates", "money", "fx_rates"):
+                if key in scope:
+                    usd_item = _pick_currency_item(scope.get(key), "usd")
+                    if usd_item is not None:
+                        break
+            if usd_item is not None:
+                break
         if usd_item is None:
             items = data.get("items")
             if isinstance(items, list):
-                for i in items:
-                    if isinstance(i, dict) and _price_item_code(i) == "usd":
-                        usd_item = i
-                        break
+                usd_item = _pick_currency_item(items, "usd")
         if usd_item is not None:
-            # The buy rate is the standard USD/MMK quote; fall back to
-            # mid / rate / value / sell when a side is missing.
-            usd = _price_field(usd_item, ("buy", "buy_price", "buy_rate", "bid"))
-            if usd is None:
-                usd = _price_field(usd_item, ("mid", "rate", "value", "price"))
-            if usd is None:
-                usd = _price_field(usd_item, ("sell", "sell_price", "sell_rate", "ask"))
-            out["usd_mmk"] = usd
+            out["usd_mmk"] = _usd_from_item(usd_item)
         if out["usd_mmk"] is None:
-            # Flat layout: data["usd"] / data["usd_mmk"] as a bare number.
-            for key in ("usd_mmk", "usd", "dollar", "USD"):
-                v = _price_number(data.get(key))
-                if v is not None:
-                    out["usd_mmk"] = v
+            # Flat layout: a bare number, or an item dict/list, under a
+            # USD-named key at the data (or root) level. Keys are
+            # matched case-insensitively ("USD", "usd", "US Dollar",
+            # "USDMMK").
+            for scope in (data, root):
+                if not isinstance(scope, dict):
+                    continue
+                for k, v in scope.items():
+                    if not isinstance(k, str):
+                        continue
+                    if _norm_code(k) in ("usd", "usdmmk", "usdollar",
+                                         "usdollarmmk", "dollar"):
+                        num = _price_number(v)
+                        if num is not None:
+                            out["usd_mmk"] = num
+                            break
+                        if isinstance(v, dict):
+                            usd = _usd_from_item(v)
+                            if usd is not None:
+                                out["usd_mmk"] = usd
+                                break
+                        if isinstance(v, list):
+                            item = _pick_currency_item(v, "usd")
+                            if item is not None:
+                                usd = _usd_from_item(item)
+                                if usd is not None:
+                                    out["usd_mmk"] = usd
+                                    break
+                if out["usd_mmk"] is not None:
                     break
     except Exception:
         pass
@@ -1523,6 +1820,15 @@ class Scheduler:
         self.prices_auth_failed = False
         # Market prices (v1.3): last failed fetch, for the 1-hour retry gate.
         self.prices_last_failed = 0.0
+        # SetLive history backfill (v1.3.1): epoch of the last history
+        # fetch (0.0 = never, so the first cycle after startup is due
+        # when a slot needs filling), per-slot retry stamps
+        # ("YYYY-MM-DD/key@offset-minutes") already attempted today, and
+        # a per-feature auth flag (a 401/403 on /twod-results disables
+        # ONLY the backfill).
+        self.setlive_history_last = 0.0
+        self.setlive_history_checked = set()
+        self.setlive_history_auth_failed = False
         if self.setlive_key:
             log("SetLive enabled (key configured)")
         else:
@@ -1566,6 +1872,60 @@ class Scheduler:
             self.setlive_done["%s/%s" % (today, key)] = True
             return True
         return True  # charged call happened even if nothing was recorded
+
+    def _poll_setlive_history(self, now, reason):
+        """One /twod-results fetch; fills any still-null opening slot
+        whose live window has closed (slot+12min) with the history's
+        internet/modern values. Returns True when the state changed or a
+        charged call happened (so the count persists). A 401/403
+        disables ONLY the backfill."""
+        self.setlive_history_last = time.time()
+        payload, err, code = fetch_setlive_history(self.setlive_key)
+        if err is not None:
+            if code in (401, 403):
+                self.setlive_history_auth_failed = True
+                log("SetLive history disabled: %s (history only; 2D/3D/prices keep running)" % err)
+            else:
+                log("SetLive history fetch failed (%s): %s" % (reason, err))
+            return False
+        note_setlive_call(self.state, now, "history %s" % reason)
+        today = fmt_date(now)
+        now_seconds = now.hour * 3600 + now.minute * 60 + now.second
+        ext = extract_setlive_history(payload, today)
+        filled = False
+        for key in OPEN_SLOTS:
+            if get_slot(self.state, today, key) is not None:
+                continue
+            if now_seconds < SLOT_TARGETS[key] + SETLIVE_HISTORY_MIN_AGE_MINUTES * 60:
+                continue
+            vals = ext.get(key) or {}
+            if apply_setlive_history_fill(self.state, today, key,
+                                          vals.get("internet"),
+                                          vals.get("modern"), now):
+                log("SetLive history (%s): slot %s filled — internet %s, modern %s"
+                    % (reason, key, vals.get("internet"),
+                       vals.get("modern") if vals.get("modern") is not None else "--"))
+                filled = True
+        if not filled:
+            log("SetLive history (%s): nothing to fill for %s" % (reason, today))
+        return True  # a charged call happened; persist the count
+
+    def _history_backfill_due(self, now, now_seconds, today):
+        """True when the hourly/startup sweep should run: a key is set,
+        the history endpoint is not auth-disabled, some opening slot for
+        today is still null AND past slot+12min, and the last history
+        fetch was at least SETLIVE_HISTORY_INTERVAL_SECONDS ago (0.0 =
+        never, so the first cycle after startup is due when a slot needs
+        filling)."""
+        if not self.setlive_key or self.setlive_auth_failed or self.setlive_history_auth_failed:
+            return False
+        if time.time() - self.setlive_history_last < SETLIVE_HISTORY_INTERVAL_SECONDS:
+            return False
+        for key in OPEN_SLOTS:
+            if (get_slot(self.state, today, key) is None
+                    and now_seconds >= SLOT_TARGETS[key] + SETLIVE_HISTORY_MIN_AGE_MINUTES * 60):
+                return True
+        return False
 
     def _setlive_3d_due(self, now, now_minutes):
         """True when a SetLive 3D poll is due right now (draw day, result
@@ -1635,6 +1995,10 @@ class Scheduler:
                 log("SetLive prices fetch failed for slot %s: %s" % (slot, err))
             self.prices_last_failed = time.time()
             return False
+        # v1.3.1: log the response shape (keys + currencies fragment)
+        # so the next deploy reveals the exact /market-prices layout
+        # if USD or the grade still miss.
+        _log_prices_shape(payload, slot)
         note_setlive_call(self.state, now, "prices %s" % slot)
         ext = extract_prices(payload)
         today = fmt_date(now)
@@ -1714,10 +2078,12 @@ class Scheduler:
                     % (key, set_value, format(value, ",.2f"), calculate_2d(set_value, value)))
 
         # 2b. SetLive override for today's opening slots (v1.2). Poll ONLY
-        # inside [slot, slot+12min], at most once a minute per slot, and
-        # stop once the confirmed internet value is applied. Tick capture
-        # above keeps running; if SetLive yields nothing by slot+12min
-        # the tick capture stands. No key -> this whole step is skipped.
+        # inside [slot, slot+20min] (v1.3.1: the Free answer is a
+        # 15-min-delayed snapshot, so the values only appear at
+        # ~slot+18min), at most once a minute per slot, and stop once the
+        # confirmed internet value is applied. Tick capture above keeps
+        # running; if SetLive yields nothing by slot+20min the tick
+        # capture stands. No key -> this whole step is skipped.
         if self.setlive_key and not self.setlive_auth_failed:
             for key in OPEN_SLOTS:
                 target = SLOT_TARGETS[key]
@@ -1731,6 +2097,35 @@ class Scheduler:
                     continue
                 self.setlive_last_poll[stamp] = time.time()
                 changed = self._poll_setlive(key, today, now) or changed
+
+        # 2c. SetLive history backfill (v1.3.1): recover a missed opening
+        # slot from /twod-results. Retries at slot+12/+20/+45min (one
+        # call covers both slots), plus the hourly sweep while a slot is
+        # still fillable. Each run happens ONLY when a slot actually
+        # needs filling, so a normal day costs zero extra calls. Never
+        # overwrites; fills only real two-digit values. The slot+12min
+        # retry runs while the live poll (cap 20min) is still active,
+        # but it only fills null slots, so it cannot clobber the live
+        # override — and the live poll can still correct a backfilled
+        # record if its value differs.
+        if (self.setlive_key and not self.setlive_auth_failed
+                and not self.setlive_history_auth_failed):
+            due_stamps = []
+            for key in OPEN_SLOTS:
+                if get_slot(self.state, today, key) is not None:
+                    continue
+                target = SLOT_TARGETS[key]
+                for off in SETLIVE_HISTORY_RETRY_OFFSETS_MINUTES:
+                    stamp = "%s/%s@%d" % (today, key, off)
+                    if (now_seconds >= target + off * 60
+                            and stamp not in self.setlive_history_checked):
+                        due_stamps.append(stamp)
+            if due_stamps:
+                for stamp in due_stamps:
+                    self.setlive_history_checked.add(stamp)
+                changed = self._poll_setlive_history(now, "retry") or changed
+            elif self._history_backfill_due(now, now_seconds, today):
+                changed = self._poll_setlive_history(now, "hourly") or changed
 
         # 3. 3D (v1.3): SetLive is PRIMARY on draw days; the GLO scrape
         # is only the fallback (16:00 cutoff, or no key / auth failed).
