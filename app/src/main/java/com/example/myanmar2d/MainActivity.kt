@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -223,17 +224,6 @@ private fun AppRoot() {
                     overlayBarEnabled = overlayBarEnabled,
                     onToggleOverlayBar = onToggleOverlayBar
                 )
-                LiveTickerBar(
-                    live = livePreview,
-                    thai = thaiLottery,
-                    marketLive = isMarketLiveNow(
-                        secondsSinceMidnight(
-                            NetworkTime.now().get(Calendar.HOUR_OF_DAY),
-                            NetworkTime.now().get(Calendar.MINUTE),
-                            NetworkTime.now().get(Calendar.SECOND)
-                        )
-                    )
-                )
             }
         }
     ) { padding ->
@@ -254,92 +244,6 @@ private fun AppRoot() {
                 Tab.RESULTS_3D -> ThaiHistoryScreen()
             }
         }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun LiveTickerBar(live: LivePreview?, thai: GloRepository.GloDrawResult?, marketLive: Boolean) {
-    // Draw-day rule (Po, Dec 1): on the 1st/16th the bar stays blank for
-    // Thai until today's result is actually stored — the previous draw's
-    // number must not be shown on a draw-day morning. "" means blank:
-    // the whole "Thai ..." segment is omitted below.
-    val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(NetworkTime.now().time)
-    val thaiText = GloRepository.liveBarThai(thai, todayKey)
-    val thaiSegment = if (thaiText.isEmpty()) "" else "  |  Thai: $thaiText"
-
-    if (!marketLive) {
-        val nowSecondsForLabel = secondsSinceMidnight(
-            NetworkTime.now().get(Calendar.HOUR_OF_DAY),
-            NetworkTime.now().get(Calendar.MINUTE),
-            NetworkTime.now().get(Calendar.SECOND)
-        )
-        Surface(modifier = Modifier.fillMaxWidth(), color = YellowTop, shadowElevation = 4.dp) {
-            Text(
-                "Market Break  \u2022  ${marketReopenLabel(nowSecondsForLabel)}$thaiSegment",
-                color = InkDark.copy(alpha = 0.75f),
-                fontSize = 12.sp,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).padding(horizontal = 12.dp)
-            )
-        }
-        return
-    }
-
-    val setText = live?.let { "%.2f".format(it.set) } ?: "1569.49"
-    val valueText = live?.let { "%,.2f".format(it.value) } ?: "54,381.15"
-
-    val tickerText = buildAnnotatedString {
-        append("Set ")
-        // highlight the 2nd digit after Set's decimal point
-        val setParts = setText.split('.')
-        if (setParts.size > 1 && setParts[1].length >= 2) {
-            append(setParts[0] + "." + setParts[1].substring(0, 1))
-            withStyle(SpanStyle(color = GoldGreen, fontWeight = FontWeight.Bold)) {
-                append(setParts[1].substring(1, 2))
-            }
-            if (setParts[1].length > 2) append(setParts[1].substring(2))
-        } else {
-            append(setText)
-        }
-
-        append("     |     Val ")
-        // highlight the 1 digit right before Val's decimal point
-        val valParts = valueText.split('.')
-        val valInt = valParts.getOrNull(0).orEmpty()
-        if (valParts.size > 1 && valInt.isNotEmpty()) {
-            append(valInt.substring(0, valInt.length - 1))
-            withStyle(SpanStyle(color = GoldGreen, fontWeight = FontWeight.Bold)) {
-                append(valInt.substring(valInt.length - 1))
-            }
-            append("." + valParts[1])
-        } else {
-            append(valueText)
-        }
-
-        if (thaiSegment.isNotEmpty()) append("     |     Thai: $thaiText     |     ")
-    }
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = YellowTop,
-        shadowElevation = 4.dp
-    ) {
-        Text(
-            text = tickerText,
-            color = InkDark,
-            fontSize = 12.sp,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp)
-                .basicMarquee(
-                    iterations = Int.MAX_VALUE,
-                    velocity = 55.dp
-                )
-        )
     }
 }
 
@@ -654,7 +558,6 @@ private fun HomeScreen(
     var slot0930 by remember { mutableStateOf<CapturedSlot?>(null) }
     var slot1400 by remember { mutableStateOf<CapturedSlot?>(null) }
     var lastResetDate by remember { mutableStateOf("") }
-    var lastError by remember { mutableStateOf<String?>(null) }
 
     // v1.4.0 group blink: ONE shared pulse for the whole live number block
     // (big number + SET row + Value row) so they blink as a single unit.
@@ -767,7 +670,7 @@ private fun HomeScreen(
                             slot0930 = CapturedSlot(winner.set, winner.value, today, winner.capturedAt)
                         }
                     }
-                    is SettradeRepository.FetchResult.Failure -> lastError = result.reason
+                    is SettradeRepository.FetchResult.Failure -> Log.d("Myanmar2D", "live fetch issue: ${result.reason}")
                 }
             }
             if (slot1400 == null && nowSeconds in slot1400Target..(slot1400Target + CAPTURE_GRACE_SECONDS)) {
@@ -783,7 +686,7 @@ private fun HomeScreen(
                             slot1400 = CapturedSlot(winner.set, winner.value, today, winner.capturedAt)
                         }
                     }
-                    is SettradeRepository.FetchResult.Failure -> lastError = result.reason
+                    is SettradeRepository.FetchResult.Failure -> Log.d("Myanmar2D", "live fetch issue: ${result.reason}")
                 }
             }
 
@@ -794,7 +697,7 @@ private fun HomeScreen(
                         val winner = HistoryStore.recordSlotIfAbsent(context, today, HistoryStore.SLOT_1201, result.data.set, result.data.value, capturedAt)
                         slot1 = CapturedSlot(winner.set, winner.value, today, winner.capturedAt)
                     }
-                    is SettradeRepository.FetchResult.Failure -> lastError = result.reason
+                    is SettradeRepository.FetchResult.Failure -> Log.d("Myanmar2D", "live fetch issue: ${result.reason}")
                 }
             }
             if (slot2 == null && nowSeconds in slot2Target..(slot2Target + CAPTURE_GRACE_SECONDS)) {
@@ -804,7 +707,7 @@ private fun HomeScreen(
                         val winner = HistoryStore.recordSlotIfAbsent(context, today, HistoryStore.SLOT_1630, result.data.set, result.data.value, capturedAt)
                         slot2 = CapturedSlot(winner.set, winner.value, today, winner.capturedAt)
                     }
-                    is SettradeRepository.FetchResult.Failure -> lastError = result.reason
+                    is SettradeRepository.FetchResult.Failure -> Log.d("Myanmar2D", "live fetch issue: ${result.reason}")
                 }
             }
 
@@ -943,15 +846,6 @@ private fun HomeScreen(
             }
         }
 
-        lastError?.let {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "Last fetch issue: $it",
-                fontSize = 11.sp,
-                color = InkDark,
-                modifier = Modifier.padding(horizontal = 8.dp)
-            )
-        }
 
         Spacer(Modifier.height(16.dp))
 
