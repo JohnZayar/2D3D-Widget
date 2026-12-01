@@ -15,9 +15,12 @@ import java.net.URL
  *
  * Every call returns null on ANY failure (server down, DNS missing, bad
  * HTTP code, unparseable body, null set/value) — callers always fall back
- * to the local fetch paths (SettradeRepository / GloRepository). Short
- * timeouts (connect 4 s, read 6 s) so a dead server falls back fast and
- * never stalls the live loop.
+ * to the local fetch paths (SettradeRepository / GloRepository).
+ * Timeouts are connect 15 s / read 30 s (v1.4.8, was 4 s / 6 s): long
+ * enough for a TLS fetch on a 1-6 KB/s connection to usually succeed,
+ * so the live loop's 5 s cadence actually advances the Live time
+ * instead of timing out most tries; a dead server still falls back,
+ * just after a longer wait.
  *
  * Contract (fixed):
  *   GET /api/live  -> {"set": 1467.12, "value": 54916.64,
@@ -64,8 +67,14 @@ import java.net.URL
 object ServerApi {
 
     private const val BASE_URL = "https://2dapi.23ledger.com"
-    private const val CONNECT_TIMEOUT_MS = 4_000
-    private const val READ_TIMEOUT_MS = 6_000
+    // v1.4.8: connect 15 s / read 30 s (was 4 s / 6 s). On a 1-6 KB/s
+    // connection a TLS fetch through Cloudflare routinely exceeds 4+6 s,
+    // so most live-loop tries timed out and the Live time only jumped
+    // every 5-10 min (Po, Dec 1). Longer timeouts let slow fetches
+    // succeed; a truly dead server still falls back, just after a
+    // longer wait — the fallback is the point, not the speed.
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 30_000
 
     data class ServerLive(val set: Double, val value: Double, val date: String, val time: String)
 

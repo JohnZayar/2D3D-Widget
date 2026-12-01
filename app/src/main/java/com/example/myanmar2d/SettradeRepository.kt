@@ -182,8 +182,12 @@ object SettradeRepository {
     private fun fetchHtml(urlString: String, ua: String = MOBILE_UA): Pair<Int, String?> {
         val connection = URL(urlString).openConnection() as HttpURLConnection
         return try {
-            connection.connectTimeout = 8000
-            connection.readTimeout = 8000
+            // v1.4.8: 15 s / 30 s (was 8 s / 8 s) — same slow-connection
+            // logic as ServerApi: this scrape is the fallback when the
+            // server fetch fails, and with 8 s timeouts it died on the
+            // same 1-6 KB/s connection instead of falling back.
+            connection.connectTimeout = 15000
+            connection.readTimeout = 30000
             connection.requestMethod = "GET"
             connection.instanceFollowRedirects = true
             connection.setRequestProperty("User-Agent", ua)
