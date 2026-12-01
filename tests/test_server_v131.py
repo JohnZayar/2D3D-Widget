@@ -152,15 +152,39 @@ class HistoryFillTests(unittest.TestCase):
         self.assertTrue(rec["backfilled"])
         self.assertEqual(rec["capturedAt"], "09:42:30")
 
-    def test_never_overwrites_tick_record(self):
+    def test_upgrades_tick_only_record(self):
+        # v1.3.2: a tick-only record is UPGRADED by the history value
+        # (late override) — tick set/value/tick_2d/capturedAt kept,
+        # displayed 2d + setlive_2d + modern_2d + source from SetLive.
+        # This is what fixes Dec 1 14:00 (tick 00 -> internet 91).
         state = self._state()
         srv.record_slot(state, "2026-12-01", "0930", 1470.80, 4109.24,
                         "09:30:02")
-        self.assertFalse(srv.apply_setlive_history_fill(
-            state, "2026-12-01", "0930", "79", "96", dt(2026, 12, 1, 9, 42, 30)))
+        self.assertTrue(srv.apply_setlive_history_fill(
+            state, "2026-12-01", "0930", "79", "96", dt(2026, 12, 1, 9, 50, 30)))
         rec = srv.get_slot(state, "2026-12-01", "0930")
-        self.assertEqual(rec["2d"], "09")
-        self.assertNotIn("source", rec)
+        self.assertEqual(rec["2d"], "79")
+        self.assertEqual(rec["setlive_2d"], "79")
+        self.assertEqual(rec["modern_2d"], "96")
+        self.assertEqual(rec["tick_2d"], "09")
+        self.assertEqual(rec["set"], 1470.80)
+        self.assertEqual(rec["value"], 4109.24)
+        self.assertEqual(rec["capturedAt"], "09:30:02")
+        self.assertEqual(rec["source"], "setlive-history")
+        self.assertTrue(rec["backfilled"])
+
+    def test_upgrade_is_idempotent(self):
+        # A second upgrade with the same values is a noop.
+        state = self._state()
+        srv.record_slot(state, "2026-12-01", "0930", 1470.80, 4109.24,
+                        "09:30:02")
+        now = dt(2026, 12, 1, 9, 50, 30)
+        self.assertTrue(srv.apply_setlive_history_fill(
+            state, "2026-12-01", "0930", "79", "96", now))
+        self.assertFalse(srv.apply_setlive_history_fill(
+            state, "2026-12-01", "0930", "79", "96", dt(2026, 12, 1, 10, 15, 30)))
+        rec = srv.get_slot(state, "2026-12-01", "0930")
+        self.assertEqual(rec["setliveAt"], "09:50:30")
 
     def test_never_overwrites_live_override(self):
         state = self._state()
@@ -230,8 +254,8 @@ class HistoryBackfillSchedulerTests(unittest.TestCase):
         return srv.get_slot(sched.state, "2026-12-01", key)
 
     def test_no_history_call_inside_live_window(self):
-        # 09:35 is inside the live poll window (cap 20min) and before
-        # slot+12min: the backfill must not run yet.
+        # 09:35 is before the live poll starts (slot+15min, v1.3.2)
+        # and before slot+12min: the backfill must not run yet.
         sched = self._sched(dt(2026, 12, 1, 9, 35))
         sched.cycle()
         self.assertEqual(len(self.history_calls), 0)
@@ -252,10 +276,10 @@ class HistoryBackfillSchedulerTests(unittest.TestCase):
         self.assertIsNone(rec["value"])
         # 1400 is not fillable yet (its window has not closed).
         self.assertIsNone(self._slot(sched, "1400"))
-        # Shared counter: 1 x live poll (in-window, empty answer) + 1 x
-        # prices (0800 slot due — a successful prices fetch always
-        # counts) + 1 x history retry.
-        self.assertEqual(sched.state["setlive"]["calls"], 3)
+        # Shared counter: v1.3.2 polls only from slot+15min, so at
+        # 09:42 no live poll has run yet — 1 x prices (0800 slot due)
+        # + 1 x history retry.
+        self.assertEqual(sched.state["setlive"]["calls"], 2)
 
     def test_retry_at_slot_plus_20_catches_delayed_history(self):
         # Free delay: at slot+12min the history still says "--"; the
@@ -356,13 +380,19 @@ class HistoryBackfillSchedulerTests(unittest.TestCase):
         self.assertIsNone(self._slot(sched, "0930"))
 
     def test_hourly_sweep_skipped_when_nothing_fillable(self):
-        # No fillable slot (both slots already have records) -> no
-        # history call at all, even with last fetch never.
+        # No fillable slot (both slots already have SetLive numbers) ->
+        # no history call at all, even with last fetch never.
+        # (v1.3.2: a tick-only slot IS fillable past slot+20min, so the
+        # records here carry the live override, not just the tick.)
         sched = self._sched(dt(2026, 12, 1, 10, 30, 30))
         srv.record_slot(sched.state, "2026-12-01", "0930", 1470.80, 4109.24,
                         "09:30:02")
+        srv.apply_setlive_override(sched.state, "2026-12-01", "0930",
+                                   "79", "96", dt(2026, 12, 1, 9, 48))
         srv.record_slot(sched.state, "2026-12-01", "1400", 1465.20, 34940.94,
                         "14:00:02")
+        srv.apply_setlive_override(sched.state, "2026-12-01", "1400",
+                                   "91", "00", dt(2026, 12, 1, 14, 18))
         sched.cycle()
         self.assertEqual(len(self.history_calls), 0)
 
@@ -379,9 +409,21 @@ class HistoryBackfillSchedulerTests(unittest.TestCase):
         sched.setlive_history_last = time.time() - 3601
         self.assertTrue(sched._history_backfill_due(
             dt(2026, 12, 1, 10, 42), 10 * 3600 + 42 * 60, "2026-12-01"))
-        # Slot filled -> not due.
+        # A tick-only slot is NOT due before slot+20min (the live poll
+        # is still running and history is still "--" under the Free
+        # delay) ...
+        sched.setlive_history_last = 0.0
         srv.record_slot(sched.state, "2026-12-01", "0930", 1470.80, 4109.24,
                         "09:30:02")
+        self.assertFalse(sched._history_backfill_due(
+            dt(2026, 12, 1, 9, 45), 9 * 3600 + 45 * 60, "2026-12-01"))
+        # ... but IS due once the live window has closed (v1.3.2
+        # upgrade path).
+        self.assertTrue(sched._history_backfill_due(
+            dt(2026, 12, 1, 10, 42), 10 * 3600 + 42 * 60, "2026-12-01"))
+        # Slot upgraded to the SetLive numbers -> not due.
+        srv.apply_setlive_override(sched.state, "2026-12-01", "0930",
+                                   "79", "96", dt(2026, 12, 1, 10, 42))
         self.assertFalse(sched._history_backfill_due(
             dt(2026, 12, 1, 10, 42), 10 * 3600 + 42 * 60, "2026-12-01"))
         # Auth failures -> not due.
@@ -418,12 +460,12 @@ class HistoryBackfillSchedulerTests(unittest.TestCase):
         srv.fetch_setlive_history = _count
         sched.cycle()
         self.assertEqual(len(calls), 0)
-        # The live 2D override still works at 14:00 despite the history
-        # auth failure.
+        # The live 2D override still works at 14:15 (v1.3.2 window
+        # [slot+15min, slot+20min]) despite the history auth failure.
         srv.fetch_setlive = lambda key, timeout=10: (
             {"data": {"internet_200": "91", "modern_200": "00"}},
             None, 200)
-        srv.now_yangon = lambda: dt(2026, 12, 1, 14, 0, 30)
+        srv.now_yangon = lambda: dt(2026, 12, 1, 14, 15, 30)
         sched.cycle()
         rec = self._slot(sched, "1400")
         self.assertEqual(rec["2d"], "91")

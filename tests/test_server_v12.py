@@ -257,7 +257,9 @@ class SchedulerSetliveTests(unittest.TestCase):
         self.assertEqual(sched.state["setlive"]["calls"], 0)
 
     def test_setlive_overrides_tick_2d_in_window(self):
-        sched = self._sched(dt(2026, 12, 1, 9, 30, 30))
+        # v1.3.2: the live poll window is [slot+15min, slot+20min]
+        # (the Free answer is a 15-min-delayed snapshot).
+        sched = self._sched(dt(2026, 12, 1, 9, 45, 30))
         sched.cycle()
         rec = srv.get_slot(sched.state, "2026-12-01", "0930")
         self.assertEqual(rec["2d"], "79")
@@ -271,21 +273,24 @@ class SchedulerSetliveTests(unittest.TestCase):
         self.assertEqual(sched.state["setlive"]["calls"], 2)
 
     def test_no_polling_outside_slot_windows(self):
-        # 09:29 (before the slot) and 10:30 / 14:21 (after slot+20min,
-        # v1.3.1 cap) must not poll.
-        for when in (dt(2026, 12, 1, 9, 29, 0), dt(2026, 12, 1, 10, 30, 0),
-                     dt(2026, 12, 1, 13, 59, 0), dt(2026, 12, 1, 14, 21, 0),
-                     dt(2026, 12, 1, 12, 5, 0)):
+        # v1.3.2: the window is [slot+15min, slot+20min]. Before the
+        # slot (09:29), just after it but before the poll starts
+        # (09:35, 14:05), and after slot+20min (10:30, 14:21) must not
+        # poll. 12:05 is between slots.
+        for when in (dt(2026, 12, 1, 9, 29, 0), dt(2026, 12, 1, 9, 35, 0),
+                     dt(2026, 12, 1, 10, 30, 0), dt(2026, 12, 1, 12, 5, 0),
+                     dt(2026, 12, 1, 13, 59, 0), dt(2026, 12, 1, 14, 5, 0),
+                     dt(2026, 12, 1, 14, 21, 0)):
             sched = self._sched(when)
             sched.cycle()
         self.assertEqual(len(self.setlive_calls), 0)
 
     def test_poll_interval_gate_60s(self):
-        sched = self._sched(dt(2026, 12, 1, 9, 30, 30))
+        sched = self._sched(dt(2026, 12, 1, 9, 45, 30))
         sched.cycle()
         self.assertEqual(len(self.setlive_calls), 1)
         # Simulate a cycle 30s later: last poll was <60s ago -> skip.
-        srv.now_yangon = lambda: dt(2026, 12, 1, 9, 31, 0)
+        srv.now_yangon = lambda: dt(2026, 12, 1, 9, 46, 0)
         # The slot is already done, so force the gate check instead: clear done.
         sched.setlive_done.clear()
         sched.cycle()
@@ -299,7 +304,7 @@ class SchedulerSetliveTests(unittest.TestCase):
 
     def test_tick_fallback_when_setlive_has_nothing(self):
         self.setlive_payload = {"data": {"internet_930": "--", "modern_930": "--"}}
-        sched = self._sched(dt(2026, 12, 1, 9, 30, 30))
+        sched = self._sched(dt(2026, 12, 1, 9, 45, 30))
         sched.cycle()
         rec = srv.get_slot(sched.state, "2026-12-01", "0930")
         self.assertEqual(rec["2d"], "09")  # tick stands
@@ -309,13 +314,13 @@ class SchedulerSetliveTests(unittest.TestCase):
 
     def test_auth_failure_disables_setlive(self):
         srv.fetch_setlive = lambda key, timeout=10: (None, "HTTP 401", 401)
-        sched = self._sched(dt(2026, 12, 1, 9, 30, 30))
+        sched = self._sched(dt(2026, 12, 1, 9, 45, 30))
         sched.cycle()
         self.assertTrue(sched.setlive_auth_failed)
         rec = srv.get_slot(sched.state, "2026-12-01", "0930")
         self.assertEqual(rec["2d"], "09")
         # A second cycle makes no further SetLive attempts.
-        srv.now_yangon = lambda: dt(2026, 12, 1, 9, 32, 0)
+        srv.now_yangon = lambda: dt(2026, 12, 1, 9, 46, 0)
         calls = []
 
         def _count(key, timeout=10):

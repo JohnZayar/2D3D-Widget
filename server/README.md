@@ -79,16 +79,19 @@ which Po has not approved (Dec 1: gold + dollar first, Lucky later).
 
 Credit budget (Free plan: 500 credits/month, 3 req/min): the live 2D
 polls dominate — the Free answer is a 15-min-delayed snapshot, so the
-values only appear at ~slot+18min and the 60s poll runs ~19 times per
-slot: ~38/trading day, ~830/mo. 3D drawing polls ~48/mo worst, prices
-~90/mo, history backfill ~0 on a normal day. Total ~950/mo worst —
-MORE than the Free 500, so the counter will warn at 400 and calls may
-be rejected late in the month. Mitigations (Po's call, NOT
-implemented): Starter $5/mo (10,000 credits + realtime, so polls drop
-to ~4–6/slot), or poll only from slot+15min on Free (the delay
-guarantees nothing earlier — ~6 polls/slot, ~260/mo). One shared
-monthly counter (all SetLive calls) with a warning logged at 400. The
-server never uses the SSE live stream.
+values only appear at ~slot+18min. v1.3.2 polls only inside
+[slot+15min, slot+20min]: ~6 polls per slot, ~12/trading day,
+~264/mo worst (~176 typical, since the override usually lands at
+slot+18min and stops the poll). Sat/Sun are skipped entirely for the
+2D poll and the backfill (no SET trading), and a closed/holiday day
+stops 2D polling once a SetLive answer says so. 3D drawing polls
+~48/mo worst, prices ~90/mo, history backfill ~0 on a normal day.
+Total ~400/mo worst — inside the Free 500. One shared monthly
+counter (all SetLive calls) with a warning logged at 400. The server
+never uses the SSE live stream. (v1.3.1 polled from slot+0 and cost
+~950/mo — more than the Free 500; that is what v1.3.2 fixes. The
+Starter plan, $5/month, would make the numbers realtime at ~14:03
+like kalock, but Po chose the Free route on Dec 1.)
 
 ## History backfill (v1.3.1)
 
@@ -98,17 +101,23 @@ deployed) is recovered from `GET /twod-results` (60-day history, same
 slot+12min, slot+20min and slot+45min (one call covers both slots),
 plus an hourly sweep while a slot is still fillable, plus once at
 startup — but ONLY when a slot actually needs filling, so a normal day
-costs zero extra calls. It never overwrites an existing record
-(first-capture-wins) and fills only a slot whose live window has
-closed AND whose history value is a real two-digit number (not
-`"--"`). Filled records carry `"source": "setlive-history"` and
+costs zero extra calls. It never touches a record that already has
+`setlive_2d` (live override or an earlier fill). A null slot is filled
+once its live window has closed (slot+12min); a tick-only slot is
+UPGRADED once the live window has closed (slot+20min, v1.3.2 late
+override — tick `set`/`value`/`tick_2d`/`capturedAt` are kept, the
+displayed `2d` becomes the internet value, source
+`"setlive-history"`). This is what fixes a slot like Dec 1 14:00,
+whose tick record (Internet 00) stands until the history value (91)
+arrives. Filled records carry `"source": "setlive-history"` and
 `"backfilled": true` with `set`/`value`/`tick_2d` null. The history
 endpoint is delayed the same ~15 min (verified live Dec 1 14:08:
 `internet_200`/`modern_200` still `"--"`), which is why the slot+20min
-retry is the one that usually catches the values. A 401/403 on
-`/twod-results` disables ONLY the backfill. The app needs v1.4.7 to
-display a backfilled slot (its `fetchSlots` used to skip any slot
-with null set/value).
+retry is the one that usually catches the values. Sat/Sun are skipped
+entirely for the backfill (no SET trading), like the live poll. A
+401/403 on `/twod-results` disables ONLY the backfill. The app needs
+v1.4.7 to display a backfilled slot (its `fetchSlots` used to skip any
+slot with null set/value).
 
 ## Market prices parsing (v1.3.1)
 
@@ -141,16 +150,19 @@ tick-based capture can ever reproduce them.
 
 What v1.2 does: for the two OPENING slots only (09:30 / 14:00) the
 server polls `GET /twod-result-live` once a minute inside
-[slot, slot+20min] (v1.3.1: was 12min — see below) and lets the SetLive
-**internet** value override the slot's displayed `2d` (the app shows
-the Internet variant, per the Nov 30 decision; the Modern value is
-stored as `modern_2d`). The tick-captured set/value stay in the
-record. A value is accepted when it is present and (when the answer
-carries a round_status for the slot) that status is `confirmed` or
-`corrected`. If SetLive yields nothing by slot+20min, the tick capture
-stands — and the history backfill (above) recovers the slot later.
-Closing slots (12:01 / 16:30) are tick based; 3D is SetLive based
-(see above).
+[slot+15min, slot+20min] (v1.3.2: was [slot, slot+20min] — the Free
+answer is a 15-min-delayed snapshot, so nothing exists before
+slot+15min) and lets the SetLive **internet** value override the
+slot's displayed `2d` (the app shows the Internet variant, per the Nov
+30 decision; the Modern value is stored as `modern_2d`). The
+tick-captured set/value stay in the record. A value is accepted when
+it is present and (when the answer carries a round_status for the
+slot) that status is `confirmed` or `corrected`. If SetLive yields
+nothing by slot+20min, the tick capture stands — and the history
+backfill (above) recovers or upgrades the slot later. Sat/Sun are
+skipped entirely for the 2D poll, and a SetLive answer that says
+`is_close_day` / `is_holiday` stops 2D polling for that day. Closing
+slots (12:01 / 16:30) are tick based; 3D is SetLive based (see above).
 
 CONFIRMED (Dec 1 14:06, pm2 log) — Free plan "Live 2D 15 minutes
 delayed" applies to the WHOLE `/twod-result-live` answer: every poll
@@ -158,11 +170,9 @@ logs "answer states delay 15", then "no internet value yet". Kalock
 showed the 2:00 numbers at 14:03, but our polls at 14:04/14:05/14:06
 still saw nothing. The values are manually entered ~slot+3min, so on
 a 15-min-delayed snapshot they only become visible at ~slot+18min —
-which is why the cap is 20 min and why the backfill exists. The long
-tail costs ~19 polls per slot (~830/mo for the 2D polls alone — see
-the credit budget above); Starter ($5/month, realtime, 10,000
-credits) or polling only from slot+15min is the follow-up decision
-(Po's call).
+which is why the poll runs [slot+15min, slot+20min] and why the
+backfill exists. The 2D polls cost ~264/mo worst (~176 typical) — see
+the credit budget above.
 
 ### Install the API key (Termius, host Outline-1)
 

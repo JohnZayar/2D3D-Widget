@@ -85,18 +85,27 @@ GloRepository, v1.4.2):
     line with the response's top-level keys, the gold item's keys,
     and the first 400 chars of the currencies fragment.
 
+  - v1.3.2 (Free-credit patch, Po's choice Dec 1 14:43): the live 2D
+    poll now starts at slot+15min — the Free answer is a 15-min-delayed
+    snapshot, so nothing exists before then and the first ~15 polls
+    only ever saw "--". Window [slot+15min, slot+20min], ~6 polls/slot
+    (~12/trading day, ~264/mo worst, ~176 typical). Sat/Sun are skipped
+    entirely for the 2D live poll and the history backfill (no SET
+    trading), and a SetLive answer that says is_close_day / is_holiday
+    stops 2D polling for that day. The backfill also upgrades a
+    tick-only opening slot to the SetLive numbers (late override —
+    tick set/value/tick_2d/capturedAt kept, source "setlive-history");
+    a record that already has setlive_2d is never touched.
+
 Credit budget (Free plan, 500/month, 3 req/min): the live 2D polls
 dominate — the Free answer is a 15-min-delayed snapshot, so the values
-only appear at ~slot+18min and the 60s poll runs ~19 times per slot:
-~38/trading day, ~830/mo. 3D drawing polls ~48/mo worst, prices
+only appear at ~slot+18min and the 60s poll runs inside
+[slot+15min, slot+20min]: ~6 polls per slot, ~12/trading day,
+~264/mo worst (~176 typical, since the override usually lands at
+slot+18min and stops the poll). 3D drawing polls ~48/mo worst, prices
 ~90/mo, history backfill ~0 on a normal day (a few per missed slot).
-Total ~950/mo worst — MORE than the Free 500. The shared monthly
-counter warns at 400; if SetLive enforces the allowance, calls may be
-rejected late in the month and overrides stop working. Mitigations
-(Po's call, NOT implemented): Starter $5/mo (10,000 credits +
-realtime, so polls drop to ~4-6/slot), or poll only from slot+15min
-on Free (the delay guarantees nothing earlier — ~6 polls/slot,
-~260/mo, total ~400/mo).
+Total ~400/mo worst — inside the Free 500, with the shared monthly
+counter warning at 400. The server never uses the SSE live stream.
 
 Run:  python3 server.py --port 8091 --state /root/my2d-server/state.json
 Logs go to stdout (pm2 captures them).
@@ -117,7 +126,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -392,12 +401,16 @@ def fetch_live_set_index_fresh(live_data=None, live_source=None):
 # tick/GLO based, exactly as v1.1.
 #
 # Free plan: 500 credits/month, 3 req/min. One fetched page = 1 credit.
-# We poll ONLY inside [slot, slot+12min], once a minute, only for the
-# two opening slots: worst case 2 x 12 = 24 calls/day (~528/month if
-# every day maxed — just over the allowance, but confirmation usually
-# lands in 3-6 min, so ~4-6 polls/slot is typical). A warning is logged
-# at 400 calls in the month. Never poll outside slot windows; never use
-# the SSE live stream (1 credit per active minute).
+# We poll ONLY inside [slot+15min, slot+20min] (v1.3.2: the Free answer
+# is a 15-min-delayed snapshot, so nothing exists before slot+15min —
+# polling earlier only ever saw "--" and burned ~13 extra calls/slot).
+# Only for the two opening slots, once a minute: worst case 2 x 6 = 12
+# calls/trading day (~264/month; the override usually lands at
+# slot+18min, so ~4 polls/slot is typical, ~176/month). Sat/Sun are
+# skipped entirely (no SET trading), and a SetLive answer that says
+# is_close_day / is_holiday stops 2D polling for that day. A warning is
+# logged at 400 calls in the month. Never poll outside slot windows;
+# never use the SSE live stream (1 credit per active minute).
 #
 # CONFIRMED (Dec 1 14:06, pm2 log): the Free plan's "Live 2D 15 minutes
 # delayed" applies to the WHOLE /twod-result-live answer — every poll
@@ -405,17 +418,16 @@ def fetch_live_set_index_fresh(live_data=None, live_source=None):
 # showed the 2:00 numbers at 14:03, but our polls at 14:04/14:05/14:06
 # still saw nothing. The values are manually entered ~slot+3min, so on
 # a 15-min-delayed snapshot they only become visible at ~slot+18min.
-# The cap is therefore 20 min (v1.3.1): the poll keeps running when the
-# values appear, and the history backfill (below) recovers any slot the
-# poll still misses. Credit cost of the long tail: ~19 polls per slot,
-# ~38/trading day, ~830/mo for the 2D polls alone — see the credit
-# budget note in the module docstring; the Free 500 is NOT enough for
-# 60s polling to slot+20min, so Starter ($5/mo, realtime) or polling
-# only from slot+15min is the follow-up decision (Po's call).
+# The cap is therefore 20 min (v1.3.1) and the poll starts at +15min
+# (v1.3.2): the poll keeps running when the values appear, and the
+# history backfill (below) recovers any slot the poll still misses.
+# Total Free budget with the v1.3.2 window is ~400/mo (2D ~264 + 3D
+# ~48 + prices ~90) — inside the Free 500.
 # ---------------------------------------------------------------------------
 SETLIVE_URL = "https://setlive.myanmarnode.com/api/v1/twod-result-live"
 SETLIVE_KEY_FILE = "/root/my2d-server/.setlive-key"
 SETLIVE_POLL_INTERVAL_SECONDS = 60
+SETLIVE_POLL_START_MINUTES = 15
 SETLIVE_POLL_CAP_MINUTES = 20
 SETLIVE_CREDIT_WARN_AT = 400
 SETLIVE_ACCEPT_STATUSES = ("confirmed", "corrected")
@@ -505,14 +517,29 @@ def _slot_id_matches(sid, slot_ids):
     return any(stripped == x.lstrip("0") for x in slot_ids)
 
 
+def _setlive_closed_flag(container):
+    """True when a SetLive data dict says today is a closed/holiday day
+    (is_close_day / is_holiday). Accepts a bool, 1, or a "true" string.
+    Never raises."""
+    if not isinstance(container, dict):
+        return False
+    for key in ("is_close_day", "is_holiday"):
+        v = container.get(key)
+        if v is True or v == 1 or (isinstance(v, str)
+                                   and v.strip().lower() in ("true", "1", "yes")):
+            return True
+    return False
+
+
 def extract_setlive_slot(root, slot_key):
     """Pull the modern/internet values for one opening slot out of a
     /twod-result-live response. Returns {"internet", "modern", "status",
-    "delay"} with missing pieces as None. The exact response shape is
+    "delay", "closed"} with missing pieces as None/False. The exact response shape is
     not public, so several layouts are tried (flat keys, per-variant
     dicts, per-slot containers, lists of round objects); unknown
     structure is ignored and this function never raises."""
-    result = {"internet": None, "modern": None, "status": None, "delay": None}
+    result = {"internet": None, "modern": None, "status": None, "delay": None,
+              "closed": False}
     try:
         data = root.get("data") if isinstance(root, dict) else None
         if not isinstance(data, dict):
@@ -597,6 +624,13 @@ def extract_setlive_slot(root, slot_key):
                 if meta.get(dkey) is not None:
                     result["delay"] = meta[dkey]
                     break
+
+        # 6. Trading-day flags: the answer states them for today
+        #    (is_close_day / is_holiday in the data dict). A closed day
+        #    means no SET trading and no slot values — the scheduler
+        #    stops 2D polling for that day once it sees this.
+        if _setlive_closed_flag(data) or _setlive_closed_flag(root):
+            result["closed"] = True
     except Exception:
         pass
     return result
@@ -687,14 +721,21 @@ def note_setlive_call(state, now, purpose=None):
 # still fillable, plus once at startup (the first cycle after a restart
 # is due when a slot needs filling). A run happens ONLY when a slot
 # actually needs filling, so a normal day costs ZERO extra calls.
-# Rules: NEVER overwrite an existing record (first-capture-wins); fill
-# ONLY a slot whose live window has closed (slot+12min) AND whose
-# history value is a real two-digit number (not "--"). A 401/403 on the
-# history endpoint disables ONLY the backfill (per-feature isolation,
-# like 3D/prices). The slot+12min retry runs while the live poll (cap
-# 20min) is still active, but it only fills null slots, so it cannot
-# clobber the live override — and the live poll can still correct a
-# backfilled record if its value differs.
+# Rules: NEVER touch a record that already has setlive_2d (live
+# override or an earlier fill); fill ONLY a slot whose live window has
+# closed (slot+12min for a null slot, slot+20min for a tick-only one —
+# v1.3.2: before +20min the live poll is still running and the history
+# value is still "--" under the Free delay) AND whose history value is
+# a real two-digit number (not "--"). A 401/403 on the history endpoint
+# disables ONLY the backfill (per-feature isolation, like 3D/prices).
+# The slot+12min retry runs while the live poll (cap 20min) is still
+# active, but it only fills null slots, so it cannot clobber the live
+# override — and the live poll can still correct a backfilled record
+# if its value differs. v1.3.2: a tick-only record is UPGRADED by the
+# history value (late override — tick set/value/tick_2d/capturedAt
+# kept, source "setlive-history"); this is what fixes a slot like Dec
+# 1 14:00, whose tick record (Internet 00) stands until the history
+# value (91) arrives.
 # ---------------------------------------------------------------------------
 SETLIVE_HISTORY_URL = "https://setlive.myanmarnode.com/api/v1/twod-results?per_page=7"
 SETLIVE_HISTORY_RETRY_OFFSETS_MINUTES = (12, 20, 45)
@@ -722,12 +763,15 @@ def _history_row_date(row):
 def extract_setlive_history(root, date):
     """Pull the modern/internet values for both opening slots out of a
     /twod-results response, for the given date ONLY. Returns
-    {"0930": {"internet", "modern"}, "1400": {...}} with missing pieces
-    as None. A row whose date is not `date` is never used — a wrong-day
-    row must not fill today's slots. Reuses extract_setlive_slot (same
-    flat internet_*/modern_* keys) on the matched row. Never raises."""
+    {"0930": {"internet", "modern"}, "1400": {...}, "closed": bool}
+    with missing pieces as None. "closed" is True when today's row says
+    is_close_day / is_holiday. A row whose date is not `date` is never
+    used — a wrong-day row must not fill today's slots. Reuses
+    extract_setlive_slot (same flat internet_*/modern_* keys) on the
+    matched row. Never raises."""
     out = {"0930": {"internet": None, "modern": None},
-           "1400": {"internet": None, "modern": None}}
+           "1400": {"internet": None, "modern": None},
+           "closed": False}
     try:
         data = root.get("data") if isinstance(root, dict) else None
         row = None
@@ -744,6 +788,7 @@ def extract_setlive_history(root, date):
             row = root
         if row is None:
             return out
+        out["closed"] = _setlive_closed_flag(row)
         for key in ("0930", "1400"):
             ext = extract_setlive_slot({"data": row}, key)
             out[key]["internet"] = ext.get("internet")
@@ -753,32 +798,65 @@ def extract_setlive_history(root, date):
     return out
 
 
+def _slot_needs_history(state, date, key, now_seconds):
+    """True when an opening slot should trigger a /twod-results fetch
+    right now (v1.3.2): a null slot past slot+12min (missed capture —
+    fill it), or a tick-only slot (no setlive_2d yet) past slot+20min,
+    when the live poll window has closed and history is the late
+    override. A slot that already has setlive_2d never needs history.
+    The tick-only threshold is slot+20min (not +12): before then the
+    live poll is still running and the history value is still "--"
+    under the Free delay, so an earlier fetch would only burn a call."""
+    rec = get_slot(state, date, key)
+    if rec is None:
+        return now_seconds >= SLOT_TARGETS[key] + SETLIVE_HISTORY_MIN_AGE_MINUTES * 60
+    if rec.get("setlive_2d") is not None:
+        return False
+    return now_seconds >= SLOT_TARGETS[key] + SETLIVE_POLL_CAP_MINUTES * 60
+
+
 def apply_setlive_history_fill(state, date, key, internet, modern, now):
-    """Fill a missed opening slot from the SetLive history. Creates the
-    record ONLY when the slot is still null — never overwrites an
-    existing record (first-capture-wins). The record carries no tick
-    (set/value null): the app shows the SetLive numbers via modern_2d /
-    setlive_2d and falls back to the slot's own 2d for Internet.
-    source is "setlive-history" (the app v1.4.7 accepts it for display)
-    with a "backfilled" flag for debugging. Returns True when a record
-    was created."""
+    """Fill a missed opening slot from the SetLive history, or upgrade a
+    tick-only one (v1.3.2). Creates the record ONLY when the slot is
+    still null — the record carries no tick (set/value null): the app
+    shows the SetLive numbers via modern_2d / setlive_2d and falls back
+    to the slot's own 2d for Internet. When the record EXISTS but is
+    tick-only (no setlive_2d yet), this is the LATE override: add
+    setlive_2d + modern_2d + source "setlive-history" + "backfilled"
+    and set the displayed 2d to the internet value, but KEEP the tick
+    set/value/tick_2d/capturedAt. A record that already has setlive_2d
+    (live override or an earlier fill) is never touched. source is
+    "setlive-history" (the app v1.4.7 accepts it for display) with a
+    "backfilled" flag for debugging. Returns True when a record was
+    created or upgraded."""
     if internet is None:
         return False
     day_slots = state.setdefault("slots", {}).setdefault(date, {})
-    if day_slots.get(key) is not None:
+    rec = day_slots.get(key)
+    if rec is None:
+        day_slots[key] = {
+            "set": None,
+            "value": None,
+            "2d": internet,
+            "capturedAt": fmt_time(now),
+            "tick_2d": None,
+            "setlive_2d": internet,
+            "modern_2d": modern,
+            "source": "setlive-history",
+            "backfilled": True,
+            "setliveAt": fmt_time(now),
+        }
+        return True
+    if rec.get("setlive_2d") is not None:
         return False
-    day_slots[key] = {
-        "set": None,
-        "value": None,
-        "2d": internet,
-        "capturedAt": fmt_time(now),
-        "tick_2d": None,
-        "setlive_2d": internet,
-        "modern_2d": modern,
-        "source": "setlive-history",
-        "backfilled": True,
-        "setliveAt": fmt_time(now),
-    }
+    if "tick_2d" not in rec:
+        rec["tick_2d"] = rec.get("2d")
+    rec["2d"] = internet
+    rec["setlive_2d"] = internet
+    rec["modern_2d"] = modern
+    rec["source"] = "setlive-history"
+    rec["backfilled"] = True
+    rec["setliveAt"] = fmt_time(now)
     return True
 
 
@@ -1805,6 +1883,11 @@ class Scheduler:
         self.setlive_auth_failed = False
         self.setlive_last_poll = {}  # "YYYY-MM-DD/key" -> epoch seconds
         self.setlive_done = {}       # "YYYY-MM-DD/key" -> True once applied
+        # SetLive closed days (v1.3.2): "YYYY-MM-DD" once a SetLive
+        # answer (live or history) says today is a closed/holiday day —
+        # 2D polling stops for that day. In-memory only; a restart just
+        # re-learns it from the next answer (one call).
+        self.setlive_closed_day = None
         # SetLive 3D (v1.3): phase + poll gating live in memory only; a
         # restart just re-polls once, which is harmless.
         self.setlive_3d_last_poll = 0.0
@@ -1850,6 +1933,13 @@ class Scheduler:
         ext = extract_setlive_slot(payload, key)
         if ext.get("delay") is not None:
             log("SetLive: answer states delay %r" % (ext.get("delay"),))
+        if ext.get("closed"):
+            # No SET trading today — stop 2D polling for the day.
+            if self.setlive_closed_day != today:
+                log("SetLive slot %s: today is a closed/holiday day, "
+                    "no further 2D polls" % key)
+            self.setlive_closed_day = today
+            return True  # a charged call happened; persist the count
         if not setlive_value_acceptable(ext):
             if ext.get("internet") is None:
                 log("SetLive slot %s: no internet value yet, retry next poll" % key)
@@ -1892,38 +1982,53 @@ class Scheduler:
         today = fmt_date(now)
         now_seconds = now.hour * 3600 + now.minute * 60 + now.second
         ext = extract_setlive_history(payload, today)
+        if ext.get("closed"):
+            # No SET trading today — stop 2D polling for the day.
+            if self.setlive_closed_day != today:
+                log("SetLive history (%s): today is a closed/holiday day, "
+                    "no further 2D polls" % reason)
+            self.setlive_closed_day = today
         filled = False
         for key in OPEN_SLOTS:
-            if get_slot(self.state, today, key) is not None:
-                continue
-            if now_seconds < SLOT_TARGETS[key] + SETLIVE_HISTORY_MIN_AGE_MINUTES * 60:
+            if not _slot_needs_history(self.state, today, key, now_seconds):
                 continue
             vals = ext.get(key) or {}
+            rec_before = get_slot(self.state, today, key)
+            tick_before = ((rec_before or {}).get("tick_2d")
+                           or (rec_before or {}).get("2d"))
             if apply_setlive_history_fill(self.state, today, key,
                                           vals.get("internet"),
                                           vals.get("modern"), now):
-                log("SetLive history (%s): slot %s filled — internet %s, modern %s"
-                    % (reason, key, vals.get("internet"),
-                       vals.get("modern") if vals.get("modern") is not None else "--"))
+                if rec_before is None:
+                    log("SetLive history (%s): slot %s filled — internet %s, modern %s"
+                        % (reason, key, vals.get("internet"),
+                           vals.get("modern") if vals.get("modern") is not None else "--"))
+                else:
+                    log("SetLive history (%s): slot %s upgraded to SetLive — "
+                        "internet %s, modern %s (tick %s kept)"
+                        % (reason, key, vals.get("internet"),
+                           vals.get("modern") if vals.get("modern") is not None else "--",
+                           tick_before if tick_before is not None else "?"))
                 filled = True
         if not filled:
-            log("SetLive history (%s): nothing to fill for %s" % (reason, today))
+            log("SetLive history (%s): nothing to fill or upgrade for %s"
+                % (reason, today))
         return True  # a charged call happened; persist the count
 
     def _history_backfill_due(self, now, now_seconds, today):
         """True when the hourly/startup sweep should run: a key is set,
         the history endpoint is not auth-disabled, some opening slot for
-        today is still null AND past slot+12min, and the last history
-        fetch was at least SETLIVE_HISTORY_INTERVAL_SECONDS ago (0.0 =
-        never, so the first cycle after startup is due when a slot needs
-        filling)."""
+        today still needs history (null past slot+12min, or tick-only
+        past slot+20min — see _slot_needs_history), and the last
+        history fetch was at least SETLIVE_HISTORY_INTERVAL_SECONDS
+        ago (0.0 = never, so the first cycle after startup is due when
+        a slot needs filling)."""
         if not self.setlive_key or self.setlive_auth_failed or self.setlive_history_auth_failed:
             return False
         if time.time() - self.setlive_history_last < SETLIVE_HISTORY_INTERVAL_SECONDS:
             return False
         for key in OPEN_SLOTS:
-            if (get_slot(self.state, today, key) is None
-                    and now_seconds >= SLOT_TARGETS[key] + SETLIVE_HISTORY_MIN_AGE_MINUTES * 60):
+            if _slot_needs_history(self.state, today, key, now_seconds):
                 return True
         return False
 
@@ -2078,16 +2183,21 @@ class Scheduler:
                     % (key, set_value, format(value, ",.2f"), calculate_2d(set_value, value)))
 
         # 2b. SetLive override for today's opening slots (v1.2). Poll ONLY
-        # inside [slot, slot+20min] (v1.3.1: the Free answer is a
-        # 15-min-delayed snapshot, so the values only appear at
-        # ~slot+18min), at most once a minute per slot, and stop once the
-        # confirmed internet value is applied. Tick capture above keeps
-        # running; if SetLive yields nothing by slot+20min the tick
-        # capture stands. No key -> this whole step is skipped.
-        if self.setlive_key and not self.setlive_auth_failed:
+        # inside [slot+15min, slot+20min] (v1.3.2: the Free answer is a
+        # 15-min-delayed snapshot, so nothing exists before slot+15min —
+        # polling earlier only ever saw "--" and burned ~13 calls/slot),
+        # at most once a minute per slot, and stop once the confirmed
+        # internet value is applied. Tick capture above keeps running;
+        # if SetLive yields nothing by slot+20min the tick capture
+        # stands. No key -> this whole step is skipped. Sat/Sun are
+        # skipped entirely (no SET trading), and once a SetLive answer
+        # says today is a closed/holiday day, no further windows run.
+        if (self.setlive_key and not self.setlive_auth_failed
+                and now.weekday() < 5 and self.setlive_closed_day != today):
             for key in OPEN_SLOTS:
                 target = SLOT_TARGETS[key]
-                if not (target <= now_seconds <= target + SETLIVE_POLL_CAP_MINUTES * 60):
+                if not (target + SETLIVE_POLL_START_MINUTES * 60 <= now_seconds
+                        <= target + SETLIVE_POLL_CAP_MINUTES * 60):
                     continue
                 stamp = "%s/%s" % (today, key)
                 if self.setlive_done.get(stamp):
@@ -2099,20 +2209,21 @@ class Scheduler:
                 changed = self._poll_setlive(key, today, now) or changed
 
         # 2c. SetLive history backfill (v1.3.1): recover a missed opening
-        # slot from /twod-results. Retries at slot+12/+20/+45min (one
-        # call covers both slots), plus the hourly sweep while a slot is
-        # still fillable. Each run happens ONLY when a slot actually
-        # needs filling, so a normal day costs zero extra calls. Never
-        # overwrites; fills only real two-digit values. The slot+12min
-        # retry runs while the live poll (cap 20min) is still active,
-        # but it only fills null slots, so it cannot clobber the live
-        # override — and the live poll can still correct a backfilled
-        # record if its value differs.
+        # slot from /twod-results, or upgrade a tick-only one to the
+        # SetLive numbers (v1.3.2 late override). Retries at
+        # slot+12/+20/+45min (one call covers both slots), plus the
+        # hourly sweep while a slot is still fillable. Each run happens
+        # ONLY when a slot actually needs filling, so a normal day costs
+        # zero extra calls. A tick-only slot only becomes fillable at
+        # slot+20min (see _slot_needs_history) — the +12min retry is
+        # for null slots. Sat/Sun and closed days are skipped, like the
+        # live poll above.
         if (self.setlive_key and not self.setlive_auth_failed
-                and not self.setlive_history_auth_failed):
+                and not self.setlive_history_auth_failed
+                and now.weekday() < 5 and self.setlive_closed_day != today):
             due_stamps = []
             for key in OPEN_SLOTS:
-                if get_slot(self.state, today, key) is not None:
+                if not _slot_needs_history(self.state, today, key, now_seconds):
                     continue
                 target = SLOT_TARGETS[key]
                 for off in SETLIVE_HISTORY_RETRY_OFFSETS_MINUTES:

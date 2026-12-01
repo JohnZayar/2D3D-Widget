@@ -629,8 +629,9 @@ class AuthIsolationTests(unittest.TestCase):
         sched.cycle()
         self.assertTrue(sched.setlive_3d_auth_failed)
         self.assertFalse(sched.setlive_auth_failed)
-        # 2D override still works at the next opening slot.
-        srv.now_yangon = lambda: dt(2026, 12, 1, 9, 30, 30)
+        # 2D override still works at the next opening slot (v1.3.2: the
+        # live poll starts at slot+15min, so the check runs at 09:45).
+        srv.now_yangon = lambda: dt(2026, 12, 1, 9, 45, 30)
         sched2 = srv.Scheduler(self.state_path, poll_seconds=30, setlive_key="k")
         sched2.cycle()
         rec = srv.get_slot(sched2.state, "2026-12-01", "0930")
