@@ -39,6 +39,11 @@ GloRepository, v1.4.2):
     print ("Last Update" within 2 min of network time) AND only once the
     numbers are provably the new session's (trading Value changed vs the
     previous session's finals). First capture wins for the day.
+  - v1.2: the opening slots' displayed 2d is then OVERRIDDEN by the
+    SetLive feed (internet_* value, the same number every Myanmar 2D
+    app shows) when it arrives, a few minutes after the slot. The
+    tick-captured set/value stay in the record. No SetLive key ->
+    tick-only, exactly like v1.1.
   - Closing slots (12:01 / 16:30) take the normal live fetch.
   - 3D: fast portals (Sanook / Kapook / Thairath, raced) first, official
     GLO POST as confirmation; backfill of past draws via GLO POST.
@@ -62,7 +67,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -315,6 +320,282 @@ def fetch_live_set_index_fresh(live_data=None, live_source=None):
             return (live_data, "settrade fallback (set.or.th stale)")
         return (None, "stale set.or.th print (Last Update older than 2 min)")
     return (orth[0], "set.or.th (fresh)")
+
+
+# ---------------------------------------------------------------------------
+# SetLive (v1.2) — the shared feed every Myanmar 2D app reads.
+#
+# Dec 1 09:30 kalock showed Modern 96 / Internet 79 while the live SET
+# ticks gave 04 (09:30) / 09 (09:36) — and every other 2D app showed the
+# same 96/79. The numbers come from SetLive (setlive.myanmarnode.com):
+# its API docs state verbatim that the modern_* and internet_* fields
+# "are manually updated by an external source. They may arrive a few
+# minutes after the official draw time." A person types them in from an
+# external source — they are NOT computed from the live ticks, which is
+# why no tick-based capture can ever reproduce them.
+#
+# So for the two OPENING slots (09:30 / 14:00) the server now polls
+# GET /twod-result-live and lets the SetLive internet_* value override
+# the slot's displayed 2d. The tick-captured set/value stay in the
+# record; only the 2d changes (plus setlive_2d / modern_2d / source
+# fields for transparency). Closing slots (12:01 / 16:30) and 3D stay
+# tick/GLO based, exactly as v1.1.
+#
+# Free plan: 500 credits/month, 3 req/min. One fetched page = 1 credit.
+# We poll ONLY inside [slot, slot+12min], once a minute, only for the
+# two opening slots: worst case 2 x 12 = 24 calls/day (~528/month if
+# every day maxed — just over the allowance, but confirmation usually
+# lands in 3-6 min, so ~4-6 polls/slot is typical). A warning is logged
+# at 400 calls in the month. Never poll outside slot windows; never use
+# the SSE live stream (1 credit per active minute).
+#
+# OPEN RISK (Free plan): "Live 2D 15 minutes delayed". It is not known
+# whether the delay also applies to the STORED modern/internet slot
+# results. If it does, our 14:00 number may appear ~15 min after the
+# slot (later than kalock's ~6 min) but still matching — and the 12-min
+# poll cap would miss it entirely. Watch the 14:00 test: if the value
+# arrives late, raise SETLIVE_POLL_CAP_MINUTES (and consider Starter,
+# $5/mo, realtime, 10,000 credits).
+# ---------------------------------------------------------------------------
+SETLIVE_URL = "https://setlive.myanmarnode.com/api/v1/twod-result-live"
+SETLIVE_KEY_FILE = "/root/my2d-server/.setlive-key"
+SETLIVE_POLL_INTERVAL_SECONDS = 60
+SETLIVE_POLL_CAP_MINUTES = 12
+SETLIVE_CREDIT_WARN_AT = 400
+SETLIVE_ACCEPT_STATUSES = ("confirmed", "corrected")
+
+# Slot ids SetLive uses for the modern/internet slots (from its webhook
+# docs: modern/internet slots are 9:30 and 2:00). Extra spellings are
+# tried because the exact response shape is not public.
+SETLIVE_SLOT_IDS = {"0930": ("930", "0930", "9:30", "09:30"),
+                    "1400": ("200", "1400", "2:00", "14:00")}
+
+
+def load_setlive_key(key_file=SETLIVE_KEY_FILE):
+    """Returns the SetLive API key or None. Key file first line wins,
+    else the SETLIVE_API_KEY environment variable. The key is NEVER
+    logged or stored anywhere else."""
+    try:
+        with open(key_file, "r", encoding="utf-8") as f:
+            key = f.readline().strip()
+        if key:
+            return key
+    except Exception:
+        pass
+    return os.environ.get("SETLIVE_API_KEY") or None
+
+
+def fetch_setlive(key, timeout=10):
+    """GET /twod-result-live. Returns (parsed_json_or_None, error_or_None,
+    http_code). Never raises; never logs the key. A 401/403 means the key
+    is wrong or the request was blocked."""
+    req = urllib.request.Request(SETLIVE_URL, method="GET")
+    req.add_header("X-API-Key", key)
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", MOBILE_UA)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            code = resp.status
+    except urllib.error.HTTPError as e:
+        return (None, "HTTP %s" % e.code, e.code)
+    except Exception as e:
+        return (None, "%s: %s" % (type(e).__name__, e), None)
+    if code not in range(200, 300):
+        return (None, "HTTP %s" % code, code)
+    try:
+        return (json.loads(raw), None, code)
+    except Exception:
+        return (None, "unparseable SetLive response", code)
+
+
+def _setlive_two_digit(value):
+    """Normalise a SetLive 2D field to a two-digit string, or None.
+    Accepts "96", 96, "09". Rejects "--", "", None, non-numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            n = int(value)
+        except Exception:
+            return None
+        return "%02d" % n if 0 <= n <= 99 else None
+    if isinstance(value, str):
+        v = value.strip()
+        if re.fullmatch(r"\d{1,2}", v):
+            return "%02d" % int(v)
+        return None
+    return None
+
+
+def _slot_id_matches(sid, slot_ids):
+    """True when a response slot id names one of our slot ids
+    (tolerates "930" vs "0930", int vs str)."""
+    try:
+        s = str(sid).strip()
+    except Exception:
+        return False
+    if s in slot_ids:
+        return True
+    stripped = s.lstrip("0") or "0"
+    return any(stripped == x.lstrip("0") for x in slot_ids)
+
+
+def extract_setlive_slot(root, slot_key):
+    """Pull the modern/internet values for one opening slot out of a
+    /twod-result-live response. Returns {"internet", "modern", "status",
+    "delay"} with missing pieces as None. The exact response shape is
+    not public, so several layouts are tried (flat keys, per-variant
+    dicts, per-slot containers, lists of round objects); unknown
+    structure is ignored and this function never raises."""
+    result = {"internet": None, "modern": None, "status": None, "delay": None}
+    try:
+        data = root.get("data") if isinstance(root, dict) else None
+        if not isinstance(data, dict):
+            data = root if isinstance(root, dict) else {}
+        slot_ids = SETLIVE_SLOT_IDS.get(slot_key, (slot_key,))
+
+        # 1. Flat keys: internet_930 / modern_930 / internet930 ...
+        for fname in ("internet", "modern"):
+            for sid in slot_ids:
+                for key in ("%s_%s" % (fname, sid), "%s%s" % (fname, sid)):
+                    v = _setlive_two_digit(data.get(key))
+                    if v is not None:
+                        result[fname] = v
+                        break
+                if result[fname] is not None:
+                    break
+
+        # 2. Per-variant dicts: data["internet"] = {"930": "79"}.
+        for fname in ("internet", "modern"):
+            if result[fname] is not None:
+                continue
+            sub = data.get(fname)
+            if isinstance(sub, dict):
+                for sid in slot_ids:
+                    v = _setlive_two_digit(sub.get(sid))
+                    if v is not None:
+                        result[fname] = v
+                        break
+
+        # 3. Per-slot containers: data["rounds"/"slots"/"results"] keyed
+        #    by slot id, or a list of {slot, modern, internet} objects.
+        containers = []
+        for ckey in ("rounds", "slots", "results", "board", "today"):
+            c = data.get(ckey)
+            if isinstance(c, dict):
+                containers.append(c)
+            elif isinstance(c, list):
+                for item in c:
+                    if isinstance(item, dict):
+                        containers.append(item)
+        for c in containers:
+            if "slot" in c or "round" in c:
+                if not _slot_id_matches(c.get("slot") if "slot" in c else c.get("round"), slot_ids):
+                    continue
+                for fname in ("internet", "modern"):
+                    if result[fname] is None:
+                        v = _setlive_two_digit(c.get(fname) or c.get(fname + "_2d") or c.get(fname + "2d"))
+                        if v is not None:
+                            result[fname] = v
+            else:
+                for sid in slot_ids:
+                    sub = c.get(sid)
+                    if isinstance(sub, dict):
+                        for fname in ("internet", "modern"):
+                            if result[fname] is None:
+                                v = _setlive_two_digit(sub.get(fname) or sub.get(fname + "_2d"))
+                                if v is not None:
+                                    result[fname] = v
+
+        # 4. round_status for this slot, when the answer carries one
+        #    (SET rounds only — modern/internet slots usually have no
+        #    entry, which is fine: the manual update IS the publication).
+        rs = data.get("round_status")
+        if isinstance(rs, dict):
+            for sid in slot_ids:
+                if sid in rs and isinstance(rs[sid], str):
+                    result["status"] = rs[sid].strip().lower()
+                    break
+
+        # 5. Any delay indicator the answer states (Free plan: 15 min).
+        for container in (root, data):
+            if isinstance(container, dict):
+                for dkey in ("delay_minutes", "delay", "live_delay_minutes"):
+                    if container.get(dkey) is not None:
+                        result["delay"] = container.get(dkey)
+                        break
+            if result["delay"] is not None:
+                break
+        meta = root.get("meta") if isinstance(root, dict) else None
+        if isinstance(meta, dict) and result["delay"] is None:
+            for dkey in ("delay_minutes", "delay", "live_delay_minutes"):
+                if meta.get(dkey) is not None:
+                    result["delay"] = meta[dkey]
+                    break
+    except Exception:
+        pass
+    return result
+
+
+def setlive_value_acceptable(extracted):
+    """True when the internet value may override the tick 2d: present,
+    and (no round_status for this slot, or status confirmed/corrected).
+    A status of pending/confirming/unconfirmed is NOT accepted."""
+    if extracted.get("internet") is None:
+        return False
+    status = extracted.get("status")
+    if status is None:
+        return True
+    return status in SETLIVE_ACCEPT_STATUSES
+
+
+def apply_setlive_override(state, date, key, internet, modern, now):
+    """Override a slot's displayed 2d with the SetLive internet value.
+    Keeps the tick-captured set/value; records tick_2d, setlive_2d,
+    modern_2d and source. When the tick capture has not recorded the
+    slot yet, creates the record from the latest live data. Returns
+    True when the stored record changed."""
+    day_slots = state.setdefault("slots", {}).setdefault(date, {})
+    rec = day_slots.get(key)
+    if rec is None:
+        live = state.get("live") or {}
+        if live.get("set") is None or live.get("value") is None:
+            return False
+        rec = {
+            "set": live["set"],
+            "value": live["value"],
+            "2d": calculate_2d(live["set"], live["value"]),
+            "capturedAt": fmt_time(now),
+        }
+        day_slots[key] = rec
+    if rec.get("setlive_2d") == internet and rec.get("modern_2d") == modern:
+        return False
+    if "tick_2d" not in rec:
+        rec["tick_2d"] = rec.get("2d")
+    rec["2d"] = internet
+    rec["setlive_2d"] = internet
+    rec["modern_2d"] = modern
+    rec["source"] = "setlive"
+    rec["setliveAt"] = fmt_time(now)
+    return True
+
+
+def note_setlive_call(state, now):
+    """Count one charged SetLive call for this month (resets on month
+    rollover). Logs a warning once past SETLIVE_CREDIT_WARN_AT.
+    Returns the month's call count."""
+    bucket = state.setdefault("setlive", {"month": None, "calls": 0, "warned": False})
+    month = now.strftime("%Y-%m")
+    if bucket.get("month") != month:
+        bucket["month"] = month
+        bucket["calls"] = 0
+        bucket["warned"] = False
+    bucket["calls"] = bucket.get("calls", 0) + 1
+    if bucket["calls"] >= SETLIVE_CREDIT_WARN_AT and not bucket.get("warned"):
+        bucket["warned"] = True
+        log("SetLive credit warning: %d calls this month (free allowance 500)" % bucket["calls"])
+    return bucket["calls"]
 
 
 # ---------------------------------------------------------------------------
@@ -633,7 +914,8 @@ def empty_state():
             "live": {"set": None, "value": None, "updatedAt": None, "date": None},
             "slots": {},
             "history3d": [],
-            "glo_cached": None}
+            "glo_cached": None,
+            "setlive": {"month": None, "calls": 0, "warned": False}}
 
 
 def load_state(path):
@@ -646,6 +928,7 @@ def load_state(path):
         state.setdefault("slots", {})
         state.setdefault("history3d", [])
         state.setdefault("glo_cached", None)
+        state.setdefault("setlive", {"month": None, "calls": 0, "warned": False})
         return state
     except Exception:
         return empty_state()
@@ -711,11 +994,60 @@ def is_new_session_data(set_value, value, baseline):
 # Scheduler: one poll cycle every POLL_SECONDS.
 # ---------------------------------------------------------------------------
 class Scheduler:
-    def __init__(self, state_path, poll_seconds=30):
+    def __init__(self, state_path, poll_seconds=30, setlive_key=None):
         self.state_path = state_path
         self.poll_seconds = poll_seconds
         self.state = load_state(state_path)
         self.last_glo_check = 0.0
+        # SetLive (v1.2): explicit key wins (tests), else key file / env.
+        # No key -> the server runs exactly like v1.1 (tick-only).
+        self.setlive_key = setlive_key if setlive_key is not None else load_setlive_key()
+        self.setlive_auth_failed = False
+        self.setlive_last_poll = {}  # "YYYY-MM-DD/key" -> epoch seconds
+        self.setlive_done = {}       # "YYYY-MM-DD/key" -> True once applied
+        if self.setlive_key:
+            log("SetLive enabled (key configured)")
+        else:
+            log("SetLive disabled (no key in %s or SETLIVE_API_KEY)" % SETLIVE_KEY_FILE)
+
+    def _poll_setlive(self, key, today, now):
+        """One SetLive poll for one opening slot. Returns True when the
+        stored state changed (charged call counted, or the slot's 2d
+        overridden). A bad key disables SetLive for the process."""
+        payload, err, code = fetch_setlive(self.setlive_key)
+        if err is not None:
+            if code in (401, 403):
+                self.setlive_auth_failed = True
+                log("SetLive disabled: %s (check the key, then restart)" % err)
+            else:
+                log("SetLive poll failed for slot %s: %s" % (key, err))
+            return False
+        note_setlive_call(self.state, now)
+        ext = extract_setlive_slot(payload, key)
+        if ext.get("delay") is not None:
+            log("SetLive: answer states delay %r" % (ext.get("delay"),))
+        if not setlive_value_acceptable(ext):
+            if ext.get("internet") is None:
+                log("SetLive slot %s: no internet value yet, retry next poll" % key)
+            else:
+                log("SetLive slot %s: internet %s not confirmed yet (status %s), retry next poll"
+                    % (key, ext.get("internet"), ext.get("status")))
+            return True  # a charged call happened; persist the count
+        internet = ext["internet"]
+        modern = ext.get("modern")
+        rec = get_slot(self.state, today, key)
+        if (rec is not None and rec.get("setlive_2d") == internet
+                and rec.get("modern_2d") == modern):
+            self.setlive_done["%s/%s" % (today, key)] = True
+            return True
+        tick_2d = (rec or {}).get("2d")
+        if apply_setlive_override(self.state, today, key, internet, modern, now):
+            log("SetLive slot %s: 2D %s (internet; modern %s) overrides tick %s"
+                % (key, internet, modern if modern is not None else "--",
+                   tick_2d if tick_2d is not None else "?"))
+            self.setlive_done["%s/%s" % (today, key)] = True
+            return True
+        return True  # charged call happened even if nothing was recorded
 
     def cycle(self):
         now = now_yangon()
@@ -766,6 +1098,25 @@ class Scheduler:
                 changed = True
                 log("slot %s captured: SET %.2f Value %s -> 2D %s"
                     % (key, set_value, format(value, ",.2f"), calculate_2d(set_value, value)))
+
+        # 2b. SetLive override for today's opening slots (v1.2). Poll ONLY
+        # inside [slot, slot+12min], at most once a minute per slot, and
+        # stop once the confirmed internet value is applied. Tick capture
+        # above keeps running; if SetLive yields nothing by slot+12min
+        # the tick capture stands. No key -> this whole step is skipped.
+        if self.setlive_key and not self.setlive_auth_failed:
+            for key in OPEN_SLOTS:
+                target = SLOT_TARGETS[key]
+                if not (target <= now_seconds <= target + SETLIVE_POLL_CAP_MINUTES * 60):
+                    continue
+                stamp = "%s/%s" % (today, key)
+                if self.setlive_done.get(stamp):
+                    continue
+                last = self.setlive_last_poll.get(stamp, 0.0)
+                if time.time() - last < SETLIVE_POLL_INTERVAL_SECONDS:
+                    continue
+                self.setlive_last_poll[stamp] = time.time()
+                changed = self._poll_setlive(key, today, now) or changed
 
         # 3. GLO 3D: on draw days after 14:30 poll every cycle until frozen;
         # otherwise check every 15 minutes (fetch_and_freeze no-ops when cached).
