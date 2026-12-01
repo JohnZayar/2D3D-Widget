@@ -262,21 +262,18 @@ class OverlayTickerService : Service() {
         }
     }
 
-    /** "   |   ရွှေ 16ပဲရည် 7,700,000   |   ဒေါ်လာ 5,420" ("--" when unknown). */
+    /**
+     * Po's exact format (Dec 1): "ယနေ့ ရွှေဈေး <gold> , ဒေါ်လာဈေး <dollar>"
+     * — gold first (MMK per kyattha, 16 Pe Ye headline grade), dollar
+     * second (MMK per USD), "--" for a value with no data yet.
+     */
     private fun pricesSegment(): String {
         val prices = cachedPrices
         val goldText = prices?.goldSell?.let { "%,.0f".format(it) }
             ?: prices?.goldBuy?.let { "%,.0f".format(it) }
             ?: "--"
-        val grade = prices?.goldGrade
-        val gradeLabel = when {
-            grade == null -> ""
-            grade.contains("16") -> "16ပဲရည် "
-            grade.contains("15") -> "15ပဲရည် "
-            else -> "$grade "
-        }
         val usdText = prices?.usdMmk?.let { "%,.0f".format(it) } ?: "--"
-        return "   |   ရွှေ $gradeLabel$goldText   |   ဒေါ်လာ $usdText"
+        return "   |   ယနေ့ ရွှေဈေး $goldText , ဒေါ်လာဈေး $usdText"
     }
 
     /**
