@@ -33,6 +33,13 @@ import kotlinx.coroutines.withContext
  * line of Set / Value / 2D / Thai lottery data - similar to
  * [LiveTickerBar] inside the app itself, but visible everywhere.
  *
+ * v1.4.6: the ticker also shows gold + dollar prices (server
+ * /api/prices, refreshed at most every 5 min) and the Thai first prize
+ * follows the draw-day rule (Po, Dec 1) — on the 1st/16th the previous
+ * draw's number stays hidden until today's result is actually stored
+ * (server /api/3d "liveBarThai" decides when known, else the local
+ * frozen-cache rule).
+ *
  * Requires the "Display over other apps" permission, which the user must
  * grant manually from Settings (Android does not allow requesting it via
  * a normal runtime dialog) - see [MainActivity] for the permission flow.
@@ -48,6 +55,22 @@ class OverlayTickerService : Service() {
     private var tickerView: TextView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var scrollRunnable: Runnable? = null
+
+    // v1.4.6: gold + dollar prices (server /api/prices) and the server's
+    // Live-bar Thai value (server /api/3d "liveBarThai"), both refreshed
+    // at most every 5 minutes — the ticker itself rebuilds every 10 s.
+    // Prices change slowly; a failed refresh keeps the last good values.
+    private var cachedPrices: ServerApi.ServerPrices? = null
+    private var pricesFetchedAtMs = 0L
+    private var pricesFailedAtMs = 0L
+    // Tri-state for the server Thai value: serverThaiKnown == false means
+    // never fetched (or never succeeded) — fall back to the local rule.
+    // When known, cachedServerThai is the value, or null when the server
+    // says the bar must stay blank (draw-day morning).
+    private var cachedServerThai: String? = null
+    private var serverThaiKnown = false
+    private var serverThaiFetchedAtMs = 0L
+    private var serverThaiFailedAtMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -201,9 +224,81 @@ class OverlayTickerService : Service() {
         }
     }
 
+    /**
+     * v1.4.6: refresh gold + dollar prices from the server (GET
+     * /api/prices) at most every 5 minutes. A failed refresh keeps the
+     * last good values (or nulls -> "--" on first run).
+     */
+    private suspend fun refreshPricesIfStale() {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - pricesFetchedAtMs < PRICES_REFRESH_MS) return
+        if (pricesFailedAtMs > 0 && nowMs - pricesFailedAtMs < PRICES_REFRESH_MS) return
+        val fetched = ServerApi.fetchPrices()
+        if (fetched != null) {
+            cachedPrices = fetched
+            pricesFetchedAtMs = nowMs
+        } else {
+            pricesFailedAtMs = nowMs
+        }
+    }
+
+    /**
+     * v1.4.6: refresh the server's Live-bar Thai value (GET /api/3d
+     * "liveBarThai") at most every 5 minutes. When known, the server's
+     * answer wins: a value shows it, null means blank (draw-day morning).
+     * A failed refresh keeps the previous known state (or unknown).
+     */
+    private suspend fun refreshServerThaiIfStale() {
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - serverThaiFetchedAtMs < SERVER_THAI_REFRESH_MS) return
+        if (serverThaiFailedAtMs > 0 && nowMs - serverThaiFailedAtMs < SERVER_THAI_REFRESH_MS) return
+        val fetched = ServerApi.fetch3D()
+        if (fetched != null) {
+            cachedServerThai = fetched.liveBarThai
+            serverThaiKnown = true
+            serverThaiFetchedAtMs = nowMs
+        } else {
+            serverThaiFailedAtMs = nowMs
+        }
+    }
+
+    /** "   |   ရွှေ 16ပဲရည် 7,700,000   |   ဒေါ်လာ 5,420" ("--" when unknown). */
+    private fun pricesSegment(): String {
+        val prices = cachedPrices
+        val goldText = prices?.goldSell?.let { "%,.0f".format(it) }
+            ?: prices?.goldBuy?.let { "%,.0f".format(it) }
+            ?: "--"
+        val grade = prices?.goldGrade
+        val gradeLabel = when {
+            grade == null -> ""
+            grade.contains("16") -> "16ပဲရည် "
+            grade.contains("15") -> "15ပဲရည် "
+            else -> "$grade "
+        }
+        val usdText = prices?.usdMmk?.let { "%,.0f".format(it) } ?: "--"
+        return "   |   ရွှေ $gradeLabel$goldText   |   ဒေါ်လာ $usdText"
+    }
+
+    /**
+     * The "Thai ..." segment, or "" when it must be omitted. Server-first:
+     * when the server's liveBarThai is known it decides (value -> show,
+     * null -> blank on a draw-day morning). Otherwise the local rule on
+     * the frozen cache (draw-day + cached draw is not today -> blank).
+     */
+    private fun thaiSegment(cached: GloRepository.GloDrawResult?, today: String): String {
+        if (serverThaiKnown) {
+            val value = cachedServerThai ?: return ""
+            return "   |   Thai $value"
+        }
+        val text = GloRepository.liveBarThai(cached, today)
+        if (text.isEmpty()) return ""
+        return "   |   Thai $text"
+    }
+
     private suspend fun buildTickerText(): CharSequence {
+        refreshPricesIfStale()
+        refreshServerThaiIfStale()
         val thai = GloRepository.readCached(applicationContext)
-        val thaiText = thai?.firstPrize ?: "------"
 
         val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
         val nowCal = NetworkTime.now()
@@ -233,7 +328,8 @@ class OverlayTickerService : Service() {
             sb.append("   |   2PM ").append(slot1400Text)
             sb.append("   |   4:30PM ").append(slot1630Text)
             sb.append("   |   Market Break \u2022 Reopens ").append(MarketSchedule.reopenLabel(nowSeconds))
-            sb.append("   |   Thai ").append(thaiText)
+            sb.append(pricesSegment())
+            sb.append(thaiSegment(thai, today))
             return sb
         }
 
@@ -250,7 +346,8 @@ class OverlayTickerService : Service() {
                 sb.append("   |   2D ").append(d.twoD)
                 sb.append("   |   2PM ").append(slot1400Text)
                 sb.append("   |   4:30PM ").append(slot1630Text)
-                sb.append("   |   Thai ").append(thaiText)
+                sb.append(pricesSegment())
+                sb.append(thaiSegment(thai, today))
                 sb.append("   |   Live")
             }
             is SettradeRepository.FetchResult.Failure -> {
@@ -259,7 +356,8 @@ class OverlayTickerService : Service() {
                 sb.append("   |   SET --   |   Value --")
                 sb.append("   |   2PM ").append(slot1400Text)
                 sb.append("   |   4:30PM ").append(slot1630Text)
-                sb.append("   |   Thai ").append(thaiText)
+                sb.append(pricesSegment())
+                sb.append(thaiSegment(thai, today))
                 sb.append("   |   ခဏစောင့်ပါ...")
             }
         }
@@ -317,6 +415,11 @@ class OverlayTickerService : Service() {
         // Overlay is meant to feel closer to real-time than the pull-down
         // notification, but still avoids hammering the source site.
         const val POLL_INTERVAL_MS = 10_000L
+
+        // v1.4.6: gold/dollar prices and the server Thai value refresh at
+        // most every 5 minutes (the ticker rebuilds every 10 s).
+        const val PRICES_REFRESH_MS = 5 * 60 * 1000L
+        const val SERVER_THAI_REFRESH_MS = 5 * 60 * 1000L
 
         private const val PREFS_NAME = "myanmar2d_settings"
         private const val KEY_ENABLED = "overlay_bar_enabled"

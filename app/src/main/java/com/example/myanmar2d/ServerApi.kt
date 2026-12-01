@@ -33,7 +33,23 @@ import java.net.URL
  *                      shows Modern + Internet kalock-style for those two
  *                      slots; closing slots never carry these fields.
  *   GET /api/3d    -> {"history": [{"date": "2026-11-16",
- *                      "firstPrize": "645654", "last3": "654"}]} (newest first)
+ *                      "firstPrize": "645654", "last3": "654"}],
+ *                      "liveBarThai": "645654"} (newest first)
+ *                      v1.4.6: "liveBarThai" is the first prize the Live
+ *                      bar may show right now — null on a draw day
+ *                      (1st/16th) until today's result is actually
+ *                      stored, so the bar never shows the previous
+ *                      draw's number on a draw-day morning (Po, Dec 1).
+ *   GET /api/prices -> {"date": "2026-12-01",
+ *                      "gold": {"grade": "16peye",
+ *                               "kyattha_mmk_buy": 7650000,
+ *                               "kyattha_mmk_sell": 7700000},
+ *                      "usd_mmk": 5420,
+ *                      "updatedAt": "2026-12-01 12:00:41"}
+ *                      v1.4.6: gold is MMK per kyattha (16 Pe Ye
+ *                      preferred); values are null until the server's
+ *                      first successful fetch. No Lucky Number here —
+ *                      its API needs the Plus plan (Po: later).
  *   GET /api/health -> {"ok": true}
  * No API key.
  */
@@ -109,16 +125,71 @@ object ServerApi {
     }
 
     /** GET /api/3d — newest first; null on any failure. */
-    suspend fun fetch3DHistory(): List<GloRepository.HistoryEntry>? = withContext(Dispatchers.IO) {
+    suspend fun fetch3DHistory(): List<GloRepository.HistoryEntry>? =
+        fetch3D()?.history
+
+    /**
+     * GET /api/3d with the Live-bar Thai value (v1.4.6): [Server3D.history]
+     * is the draw history (newest first); [Server3D.liveBarThai] is the
+     * first prize the Live bar may show right now, or null when it must
+     * stay blank (draw-day morning, before today's result is stored).
+     * Null when the whole call fails — callers fall back to the local
+     * GloRepository cache + its own draw-day rule.
+     */
+    data class Server3D(
+        val history: List<GloRepository.HistoryEntry>,
+        val liveBarThai: String?
+    )
+
+    suspend fun fetch3D(): Server3D? = withContext(Dispatchers.IO) {
         try {
             val root = getJson("/api/3d") ?: return@withContext null
             val arr = root.optJSONArray("history") ?: return@withContext null
-            (0 until arr.length()).mapNotNull { i ->
+            val history = (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val date = o.optString("date").takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val first = o.optString("firstPrize").takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 GloRepository.HistoryEntry(date, first)
             }
+            Server3D(
+                history = history,
+                liveBarThai = root.optString("liveBarThai").takeIf { it.isNotBlank() }
+            )
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /**
+     * v1.4.6: gold + dollar prices for the Live bar (server v1.3,
+     * GET /api/prices). [ServerPrices.goldSell] is the headline Myanmar
+     * gold price in MMK per kyattha (16 Pe Ye preferred); [usdMmk] the
+     * USD/MMK rate. Any field may be null until the server's first
+     * successful fetch — callers show "--". Null when the whole call fails.
+     */
+    data class ServerPrices(
+        val goldGrade: String?,
+        val goldBuy: Double?,
+        val goldSell: Double?,
+        val usdMmk: Double?,
+        val updatedAt: String?
+    )
+
+    /** GET /api/prices — null on any failure. */
+    suspend fun fetchPrices(): ServerPrices? = withContext(Dispatchers.IO) {
+        try {
+            val root = getJson("/api/prices") ?: return@withContext null
+            val goldObj = root.optJSONObject("gold")
+            val buy = goldObj?.let { if (it.isNull("kyattha_mmk_buy")) null else it.optDouble("kyattha_mmk_buy", Double.NaN).takeIf { v -> !v.isNaN() } }
+            val sell = goldObj?.let { if (it.isNull("kyattha_mmk_sell")) null else it.optDouble("kyattha_mmk_sell", Double.NaN).takeIf { v -> !v.isNaN() } }
+            val usd = if (root.isNull("usd_mmk")) null else root.optDouble("usd_mmk", Double.NaN).takeIf { !it.isNaN() }
+            ServerPrices(
+                goldGrade = goldObj?.optString("grade")?.takeIf { it.isNotBlank() },
+                goldBuy = buy,
+                goldSell = sell,
+                usdMmk = usd,
+                updatedAt = root.optString("updatedAt").takeIf { it.isNotBlank() }
+            )
         } catch (e: Exception) {
             null
         }

@@ -260,7 +260,13 @@ private fun AppRoot() {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LiveTickerBar(live: LivePreview?, thai: GloRepository.GloDrawResult?, marketLive: Boolean) {
-    val thaiLottery = thai?.firstPrize ?: "------"
+    // Draw-day rule (Po, Dec 1): on the 1st/16th the bar stays blank for
+    // Thai until today's result is actually stored — the previous draw's
+    // number must not be shown on a draw-day morning. "" means blank:
+    // the whole "Thai ..." segment is omitted below.
+    val todayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(NetworkTime.now().time)
+    val thaiText = GloRepository.liveBarThai(thai, todayKey)
+    val thaiSegment = if (thaiText.isEmpty()) "" else "  |  Thai: $thaiText"
 
     if (!marketLive) {
         val nowSecondsForLabel = secondsSinceMidnight(
@@ -270,7 +276,7 @@ private fun LiveTickerBar(live: LivePreview?, thai: GloRepository.GloDrawResult?
         )
         Surface(modifier = Modifier.fillMaxWidth(), color = YellowTop, shadowElevation = 4.dp) {
             Text(
-                "Market Break  \u2022  ${marketReopenLabel(nowSecondsForLabel)}  |  Thai: $thaiLottery",
+                "Market Break  \u2022  ${marketReopenLabel(nowSecondsForLabel)}$thaiSegment",
                 color = InkDark.copy(alpha = 0.75f),
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -312,7 +318,7 @@ private fun LiveTickerBar(live: LivePreview?, thai: GloRepository.GloDrawResult?
             append(valueText)
         }
 
-        append("     |     Thai: $thaiLottery     |     ")
+        if (thaiSegment.isNotEmpty()) append("     |     Thai: $thaiText     |     ")
     }
 
     Surface(

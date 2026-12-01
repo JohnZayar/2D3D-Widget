@@ -101,6 +101,22 @@ object GloRepository {
     /** "yyyy-MM-dd" key of the draw period (1st/16th) currently in effect. */
     fun currentPeriodKey(): String = keyFmt.format(currentPeriodCalendar().time)
 
+    /**
+     * Draw-day rule for the Live bar (Po, Dec 1): on the 1st/16th the bar
+     * must NOT show the previous draw's first prize — it stays blank
+     * until TODAY's result is actually stored. [cached] is the frozen
+     * result (or null); [todayKey] is "yyyy-MM-dd" from network time
+     * (never the phone clock). Returns "" when blank, the first prize
+     * otherwise ("------" when nothing is cached yet). Callers omit the
+     * whole "Thai ..." segment when this returns "".
+     */
+    fun liveBarThai(cached: GloDrawResult?, todayKey: String): String {
+        if (cached == null) return "------"
+        val day = todayKey.substring(8, 10).toIntOrNull()
+        if ((day == 1 || day == 16) && cached.drawDateKey != todayKey) return ""
+        return cached.firstPrize
+    }
+
     /** True once this period's result has been fetched and frozen locally. */
     fun hasCurrentPeriodResult(context: Context): Boolean =
         readCached(context)?.drawDateKey == currentPeriodKey()
