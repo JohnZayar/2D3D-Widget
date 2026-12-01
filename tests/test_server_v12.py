@@ -211,10 +211,15 @@ class SchedulerSetliveTests(unittest.TestCase):
         self._orig = {}
         for name in ("now_yangon", "fetch_live_set_index",
                      "fetch_set_or_th_direct", "fetch_and_freeze",
-                     "fetch_setlive"):
+                     "fetch_setlive", "fetch_setlive_3d",
+                     "fetch_setlive_prices"):
             self._orig[name] = getattr(srv, name)
         srv.fetch_and_freeze = lambda state, now: None  # no GLO network
         srv.fetch_set_or_th_direct = lambda url: None    # set.or.th blocked
+        # v1.3 endpoints must not hit the network either (a real 401 here
+        # would otherwise disable SetLive mid-test via the shared flag).
+        srv.fetch_setlive_3d = lambda key, timeout=10: ({"data": {}}, None, 200)
+        srv.fetch_setlive_prices = lambda key, timeout=10: ({"data": {}}, None, 200)
         self.setlive_calls = []
         self.setlive_payload = {"data": {"internet_930": "79", "modern_930": "96",
                                          "internet_200": "42", "modern_200": "18"}}
@@ -254,7 +259,9 @@ class SchedulerSetliveTests(unittest.TestCase):
         self.assertEqual(rec["modern_2d"], "96")
         self.assertEqual(rec["source"], "setlive")
         self.assertEqual(len(self.setlive_calls), 1)
-        self.assertEqual(sched.state["setlive"]["calls"], 1)
+        # v1.3: the same cycle also fetches the 08:00 prices slot, so the
+        # shared counter is 2 (1 x 2D poll + 1 x prices).
+        self.assertEqual(sched.state["setlive"]["calls"], 2)
 
     def test_no_polling_outside_slot_windows(self):
         # 09:29 (before the slot) and 10:30 (after slot+12min) must not poll.
@@ -289,7 +296,8 @@ class SchedulerSetliveTests(unittest.TestCase):
         rec = srv.get_slot(sched.state, "2026-12-01", "0930")
         self.assertEqual(rec["2d"], "09")  # tick stands
         self.assertNotIn("source", rec)
-        self.assertEqual(sched.state["setlive"]["calls"], 1)
+        # v1.3: +1 for the 08:00 prices slot fetched in the same cycle.
+        self.assertEqual(sched.state["setlive"]["calls"], 2)
 
     def test_auth_failure_disables_setlive(self):
         srv.fetch_setlive = lambda key, timeout=10: (None, "HTTP 401", 401)

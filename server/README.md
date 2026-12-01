@@ -1,4 +1,4 @@
-# my2d-server v1.2.0 — Myanmar 2D server fetcher (for app v1.4.4+)
+# my2d-server v1.3.0 — Myanmar 2D server fetcher (for app v1.4.6+)
 
 Server-side fetcher for the Myanmar 2D app. It runs on Outline-1 and does
 the fetching the phone used to do, on a fixed schedule:
@@ -8,6 +8,10 @@ the fetching the phone used to do, on a fixed schedule:
 - Thai GLO 3D history (1st/16th draws, backfilled to ~6 entries)
 - **v1.2:** the two opening slots' displayed 2D comes from the SetLive
   feed (the same number every Myanmar 2D app shows — see below)
+- **v1.3:** 3D comes from SetLive (`/threed-result-latest`, official
+  GLO-backed) on draw days, with the GLO scrape kept only as a
+  16:00 fallback; gold + USD prices from SetLive (`/market-prices`,
+  3x/day) for the app's Live bar
 
 The app reads from it when opened — no background service, no
 notification, nothing missed, and it opens on plain mobile data (no VPN).
@@ -22,18 +26,50 @@ Python standard library ONLY — no pip packages to install.
 
 ## API
 
-- `GET /api/health` → `{"ok": true, "version": "1.2.0", "time": "..."}`
+- `GET /api/health` → `{"ok": true, "version": "1.3.0", "time": "..."}`
 - `GET /api/live` → `{"set": 1467.12, "value": 54916.64, "updatedAt": "2026-11-30 14:19:30", "date": "2026-11-30"}`
 - `GET /api/slots?date=YYYY-MM-DD` → `{"date": "...", "slots": {"0930": {...}|null, "1201": ..., "1400": ..., "1630": ...}}`
   An opening slot overridden by SetLive carries extra fields:
   `"tick_2d"` (what the SET ticks gave), `"setlive_2d"`,
   `"modern_2d"`, `"source": "setlive"`, `"setliveAt"`. The app reads
   `"2d"` as before; the extra fields are ignored by it.
-- `GET /api/3d` → `{"history": [{"date": "2026-11-16", "firstPrize": "645654", "last3": "654"}]}` (newest first)
+- `GET /api/3d` → `{"history": [{"date": "2026-11-16", "firstPrize": "645654", "last3": "654"}], "liveBarThai": "645654"}` (newest first). `liveBarThai` is the first prize the Live bar may show right now — `null` on a draw day (1st/16th) until today's result is actually stored, so the bar never shows the previous draw's number on a draw-day morning (Po, Dec 1); on non-draw days it is the newest stored draw.
+- `GET /api/prices` → `{"date": "2026-12-01", "gold": {"grade": "16peye", "kyattha_mmk_buy": 7650000, "kyattha_mmk_sell": 7700000}, "usd_mmk": 5420, "updatedAt": "2026-12-01 12:00:41"}` — gold is MMK per kyattha (16 Pe Ye preferred); values are `null` until the first successful fetch, and the last cached values are served when a fetch fails.
 
 State lives in `/root/my2d-server/state.json` (created on first run).
 The server listens on `127.0.0.1:8091` only — it is reached from outside
 through the Cloudflare tunnel as `https://2dapi.23ledger.com`.
+
+## 3D via SetLive (v1.3)
+
+On draw days (1st/16th) the server polls `GET /threed-result-latest`
+instead of scraping GLO: official GLO-backed data, with a `schedule`
+object whose `phase` says `upcoming` / `drawing` / `delayed` / `done`.
+Polling: nothing before 14:00, one phase check per hour 14:00–14:30,
+every 5 minutes from 14:30 while the phase is `drawing`/`delayed` (or
+unknown once past 15:00). A stored result for today ends polling for
+the day. If SetLive still has nothing by 16:00, the old GLO scrape
+runs as the fallback and the log says which source won. Non-draw days:
+at most one check per day, only when the current period's result is
+missing from history (a missed draw day). Backfill of older draws
+still uses the GLO POST path. With no key, 3D runs exactly like v1.2
+(GLO scrape only).
+
+## Market prices (v1.3)
+
+`GET /market-prices` is fetched 3x/day (08:00, 12:00, 16:00 Yangon —
+prices move slowly), cached in `state.json`, and served from
+`/api/prices`: the headline Myanmar gold grade (16 Pe Ye preferred,
+buy/sell in MMK per kyattha) and the USD/MMK rate. A failed fetch
+keeps serving the last cached values with their `updatedAt`; a failed
+slot retries at most once an hour. Lucky Number is NOT fetched — its
+API (`/number-insights/2d/lucky`) needs the Plus plan ($15/month),
+which Po has not approved (Dec 1: gold + dollar first, Lucky later).
+
+Credit budget (Free plan: 500 credits/month, 3 req/min): 2D polls
+~200–260/mo + 3D drawing polls ~48/mo worst + prices ~90/mo =
+~350–400/mo. One shared monthly counter (all SetLive calls) with a
+warning logged at 400. The server never uses the SSE live stream.
 
 ## SetLive opening-slot numbers (v1.2)
 
@@ -54,15 +90,8 @@ Nov 30 decision; the Modern value is stored as `modern_2d`). The
 tick-captured set/value stay in the record. A value is accepted when it
 is present and (when the answer carries a round_status for the slot)
 that status is `confirmed` or `corrected`. If SetLive yields nothing by
-slot+12min, the tick capture stands. Closing slots (12:01 / 16:30) and
-3D are unchanged (tick/GLO based).
-
-Credit budget (Free plan: 500 credits/month, 3 req/min): worst case
-2 slots x 12 polls = 24 calls/day (~528/month if every day maxed —
-just over the allowance). Typical is ~4-6 polls/slot because
-confirmation usually lands in 3-6 minutes. The server counts its calls
-in the state file and logs a warning at 400 in the month. It never
-polls outside slot windows and never uses the SSE live stream.
+slot+12min, the tick capture stands. Closing slots (12:01 / 16:30) are
+tick based; 3D is SetLive based (see above).
 
 OPEN RISK — Free plan "Live 2D 15 minutes delayed": it is not known
 whether the delay also applies to the STORED modern/internet slot
@@ -114,10 +143,10 @@ Add one record, exactly like the existing `api.23ledger.com` one:
 
 ## Step 2 — Upload + unzip (Termius, host Outline-1)
 
-SFTP-upload `my2d-server-v1.2.zip` into `/tmp`
+SFTP-upload `my2d-server-v1.3.zip` into `/tmp`
 (Termius may rename it to a UUID name — that is fine).
 **If the file lands in /root instead of /tmp** (the SFTP file browser
-sometimes defaults there), unzip from `/root/my2d-server-v1.2.zip`
+sometimes defaults there), unzip from `/root/my2d-server-v1.3.zip`
 instead — see the note below.
 
 Then in the terminal, one command at a time:
@@ -139,10 +168,10 @@ Then check the version (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.2.0", "time": "..."}`. If it
+Expected: `{"ok": true, "version": "1.3.0", "time": "..."}`. If it
 still says `1.1.0`, the OLD zip was unzipped (check where the new zip
 actually landed with `ls -l /root/*.zip /tmp/*.zip` and unzip the
-`my2d-server-v1.2.zip` file directly).
+`my2d-server-v1.3.zip` file directly).
 
 ## Step 3 — Start it with pm2 (Termius, host Outline-1)
 
@@ -158,7 +187,7 @@ Check it answers (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.2.0", "time": "..."}`
+Expected: `{"ok": true, "version": "1.3.0", "time": "..."}`
 
 Check the live data too (separate command):
 

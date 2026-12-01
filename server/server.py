@@ -30,6 +30,13 @@ API (all GET, JSON):
                                "1630": {...} | null}}
   /api/3d                  {"history": [{"date": "2026-11-16",
                             "firstPrize": "645654", "last3": "654"}]}  (newest first)
+  /api/prices              {"date": "2026-12-01",
+                            "gold": {"grade": "16peye",
+                                     "kyattha_mmk_buy": 7650000,
+                                     "kyattha_mmk_sell": 7700000},
+                            "usd_mmk": 5420,
+                            "updatedAt": "2026-12-01 12:00:41"}
+                           (nulls until the first successful fetch)
 
 Fetch rules mirror the Android app exactly (SettradeRepository /
 GloRepository, v1.4.2):
@@ -45,8 +52,19 @@ GloRepository, v1.4.2):
     tick-captured set/value stay in the record. No SetLive key ->
     tick-only, exactly like v1.1.
   - Closing slots (12:01 / 16:30) take the normal live fetch.
-  - 3D: fast portals (Sanook / Kapook / Thairath, raced) first, official
-    GLO POST as confirmation; backfill of past draws via GLO POST.
+  - 3D (v1.3): SetLive /threed-result-latest is PRIMARY on draw days
+    (1st/16th) — official GLO-backed data with a schedule/phase field,
+    polled at most every 5 min while the draw is "drawing". The old GLO
+    scrape stays ONLY as a fallback when SetLive gives nothing by the
+    16:00 cutoff (or when no key is configured). Backfill of past draws
+    still uses the GLO POST path.
+  - Prices (v1.3): SetLive /market-prices fetched 3x/day (08:00, 12:00,
+    16:00 Yangon — prices move slowly), cached in state.json, served
+    from /api/prices. A failed fetch keeps the last cached values.
+
+Credit budget (Free plan, 500/month, 3 req/min): 2D opening-slot polls
+~200-260/mo + 3D drawing polls ~48/mo worst + prices ~90/mo =
+~350-400/mo. One shared monthly counter with a warning at 400.
 
 Run:  python3 server.py --port 8091 --state /root/my2d-server/state.json
 Logs go to stdout (pm2 captures them).
@@ -67,7 +85,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -385,11 +403,12 @@ def load_setlive_key(key_file=SETLIVE_KEY_FILE):
     return os.environ.get("SETLIVE_API_KEY") or None
 
 
-def fetch_setlive(key, timeout=10):
-    """GET /twod-result-live. Returns (parsed_json_or_None, error_or_None,
-    http_code). Never raises; never logs the key. A 401/403 means the key
-    is wrong or the request was blocked."""
-    req = urllib.request.Request(SETLIVE_URL, method="GET")
+def fetch_setlive_json(url, key, timeout=10):
+    """GET any SetLive REST endpoint. Returns (parsed_json_or_None,
+    error_or_None, http_code). Never raises; never logs the key. A
+    401/403 means the key is wrong, the plan excludes the endpoint, or
+    the request was blocked."""
+    req = urllib.request.Request(url, method="GET")
     req.add_header("X-API-Key", key)
     req.add_header("Accept", "application/json")
     req.add_header("User-Agent", MOBILE_UA)
@@ -407,6 +426,13 @@ def fetch_setlive(key, timeout=10):
         return (json.loads(raw), None, code)
     except Exception:
         return (None, "unparseable SetLive response", code)
+
+
+def fetch_setlive(key, timeout=10):
+    """GET /twod-result-live. Returns (parsed_json_or_None, error_or_None,
+    http_code). Never raises; never logs the key. A 401/403 means the key
+    is wrong or the request was blocked."""
+    return fetch_setlive_json(SETLIVE_URL, key, timeout=timeout)
 
 
 def _setlive_two_digit(value):
@@ -581,7 +607,7 @@ def apply_setlive_override(state, date, key, internet, modern, now):
     return True
 
 
-def note_setlive_call(state, now):
+def note_setlive_call(state, now, purpose=None):
     """Count one charged SetLive call for this month (resets on month
     rollover). Logs a warning once past SETLIVE_CREDIT_WARN_AT.
     Returns the month's call count."""
@@ -594,8 +620,481 @@ def note_setlive_call(state, now):
     bucket["calls"] = bucket.get("calls", 0) + 1
     if bucket["calls"] >= SETLIVE_CREDIT_WARN_AT and not bucket.get("warned"):
         bucket["warned"] = True
-        log("SetLive credit warning: %d calls this month (free allowance 500)" % bucket["calls"])
+        log("SetLive credit warning: %d calls this month (free allowance 500)%s"
+            % (bucket["calls"],
+               " (latest: %s)" % purpose if purpose else ""))
     return bucket["calls"]
+
+
+# ---------------------------------------------------------------------------
+# SetLive 3D (v1.3) — official GLO-backed 3D, replaces the scrape as the
+# primary source on draw days.
+#
+# VERIFIED on the Free plan (Dec 1 13:30, live curl from Outline-1):
+#   GET /threed-result-latest -> {"result": 1, "message": "success",
+#     "data": {"draw_date": "2026-11-16",
+#              "first_prize_number": "645654", "threed_number": "654",
+#              "source": "glo", "has_full_prize_data": true,
+#              "pdf_url": "...", "pdf_source_url": "...",
+#              "pdf_archived_at": "2026-11-16T15:49:14+06:30",
+#              "youtube_url": "...", "period": [43, 44], ...}}
+# plus a "schedule" object (per docs, since 1.13.0): next_draw_date and
+# today's draw state in Myanmar time — phase is "upcoming" before the
+# live draw, "drawing" from window_start until the result is stored,
+# "delayed" if it is still missing after the last scheduled sync, "done"
+# once it is, null on other days. Docs: poll at most every 5 minutes
+# while "drawing".
+#
+# Polling plan (draw days, 1st/16th): nothing before 14:00; one phase
+# check per hour 14:00-14:30; every 5 min from 14:30 while the phase is
+# drawing/delayed (or unknown once past 15:00, when the window should
+# have opened). A stored result for today ends polling for the day. If
+# SetLive still has nothing by 16:00, fall back to the GLO scrape
+# (fetch_and_freeze) and log which source won. Non-draw days: at most
+# ONE check per day, only when the current period's result is missing
+# from history (covers a missed draw day, e.g. the server was down).
+# A per-day cap of 20 polls bounds the worst case (~48/mo).
+# ---------------------------------------------------------------------------
+SETLIVE_3D_URL = "https://setlive.myanmarnode.com/api/v1/threed-result-latest"
+SETLIVE_3D_DRAW_START_HOUR = 14          # start polling at 14:00 Yangon
+SETLIVE_3D_DRAWING_INTERVAL_SECONDS = 300
+SETLIVE_3D_IDLE_INTERVAL_SECONDS = 3600
+SETLIVE_3D_FALLBACK_CUTOFF_MINUTES = 16 * 60   # 16:00 -> GLO fallback
+SETLIVE_3D_MAX_POLLS_PER_DAY = 20
+SETLIVE_3D_PHASES = ("upcoming", "drawing", "delayed", "done")
+
+
+def fetch_setlive_3d(key, timeout=10):
+    """GET /threed-result-latest. Same (parsed, error, code) triple as
+    fetch_setlive; never raises, never logs the key."""
+    return fetch_setlive_json(SETLIVE_3D_URL, key, timeout=timeout)
+
+
+def _setlive_3d_six_digit(value):
+    """Normalise a first-prize field to a 6-digit string, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            n = int(value)
+        except Exception:
+            return None
+        return "%06d" % n if 0 <= n <= 999999 else None
+    if isinstance(value, str):
+        v = value.strip().replace(",", "").replace(" ", "")
+        if re.fullmatch(r"\d{6}", v):
+            return v
+        return None
+    return None
+
+
+def _setlive_3d_three_digit(value):
+    """Normalise a threed_number field to a 3-digit string, or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            n = int(value)
+        except Exception:
+            return None
+        return "%03d" % n if 0 <= n <= 999 else None
+    if isinstance(value, str):
+        v = value.strip().replace(",", "").replace(" ", "")
+        if re.fullmatch(r"\d{1,3}", v):
+            return "%03d" % int(v)
+        return None
+    return None
+
+
+def _setlive_3d_date(value):
+    if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
+        return value.strip()
+    return None
+
+
+def extract_setlive_3d(root):
+    """Pull the latest 3D draw out of a /threed-result-latest response.
+    Returns {"draw_date", "first_prize", "last3", "phase",
+    "next_draw_date", "result_by"} with missing pieces as None. The
+    exact shape is mostly verified (see the header note) but several
+    layouts are tried; unknown structure is ignored and this function
+    never raises."""
+    result = {"draw_date": None, "first_prize": None, "last3": None,
+              "phase": None, "next_draw_date": None, "result_by": None}
+    try:
+        if not isinstance(root, dict):
+            return result
+        if root.get("result") == 0:
+            return result  # error shape: {"result": 0, "message": ...}
+        data = root.get("data")
+        if not isinstance(data, dict):
+            data = root
+
+        # 1. Flat keys (verified shape).
+        result["draw_date"] = _setlive_3d_date(data.get("draw_date"))
+        result["first_prize"] = _setlive_3d_six_digit(
+            data.get("first_prize_number") or data.get("first_prize")
+            or data.get("firstPrize"))
+        result["last3"] = _setlive_3d_three_digit(
+            data.get("threed_number") or data.get("threed") or data.get("last3"))
+
+        # 2. Nested containers: data["latest"/"result"/"draw"] dicts.
+        if result["first_prize"] is None or result["draw_date"] is None:
+            for ckey in ("latest", "result", "draw", "current"):
+                sub = data.get(ckey)
+                if not isinstance(sub, dict):
+                    continue
+                if result["draw_date"] is None:
+                    result["draw_date"] = _setlive_3d_date(sub.get("draw_date"))
+                if result["first_prize"] is None:
+                    result["first_prize"] = _setlive_3d_six_digit(
+                        sub.get("first_prize_number") or sub.get("first_prize")
+                        or sub.get("firstPrize"))
+                if result["last3"] is None:
+                    result["last3"] = _setlive_3d_three_digit(
+                        sub.get("threed_number") or sub.get("threed")
+                        or sub.get("last3"))
+
+        # 3. last3 derives from the first prize when not given outright.
+        if result["last3"] is None and result["first_prize"] is not None:
+            result["last3"] = result["first_prize"][-3:]
+
+        # 4. Schedule / phase (verified via docs; field may be absent).
+        sched = data.get("schedule")
+        if isinstance(sched, dict):
+            phase = sched.get("phase")
+            if isinstance(phase, str):
+                phase = phase.strip().lower()
+                if phase in SETLIVE_3D_PHASES:
+                    result["phase"] = phase
+            result["next_draw_date"] = _setlive_3d_date(sched.get("next_draw_date"))
+            rb = sched.get("result_by")
+            if isinstance(rb, str) and rb.strip():
+                result["result_by"] = rb.strip()
+        # A top-level phase (some answers flatten it) is also accepted.
+        if result["phase"] is None:
+            phase = data.get("phase")
+            if isinstance(phase, str):
+                phase = phase.strip().lower()
+                if phase in SETLIVE_3D_PHASES:
+                    result["phase"] = phase
+    except Exception:
+        pass
+    return result
+
+
+def record_3d_from_setlive(state, extracted, now):
+    """Store a SetLive 3D draw. The current period's draw goes into
+    glo_cached (so has_current_period_result() sees it and polling
+    stops) and into history; an older draw goes into history only.
+    Returns True when anything was newly stored."""
+    draw_date = extracted.get("draw_date")
+    first = extracted.get("first_prize")
+    if not draw_date or not first:
+        return False
+    last3 = extracted.get("last3") or first[-3:]
+    entry = {
+        "drawDateKey": draw_date,
+        "displayDate": draw_date,
+        "firstPrize": first,
+        "last3": last3,
+        "last2": None,
+        "source": "setlive",
+    }
+    changed = False
+    if not any(h.get("date") == draw_date
+               and h.get("firstPrize") == first
+               for h in state.get("history3d", [])):
+        append_history(state, entry)
+        changed = True
+    period_key = fmt_date(current_period(now))
+    if draw_date == period_key:
+        cached = state.get("glo_cached")
+        if not (cached and cached.get("drawDateKey") == period_key
+                and cached.get("firstPrize") == first):
+            state["glo_cached"] = entry
+            changed = True
+    return changed
+
+
+def live_bar_thai(state, now):
+    """The first prize the Live bar may show right now, or None when it
+    must stay BLANK (Po, Dec 1): on a draw day (1st/16th) the previous
+    draw's number must not be shown from the morning until TODAY's
+    result is actually stored. Once today's entry exists it is shown;
+    on non-draw days the newest stored draw is shown; None when the
+    history is empty."""
+    hist = state.get("history3d", [])
+    today_key = fmt_date(current_period(now))
+    for h in hist:
+        if h.get("date") == today_key and h.get("firstPrize"):
+            return h["firstPrize"]
+    if now.day in (1, 16):
+        return None
+    return hist[0].get("firstPrize") if hist else None
+
+
+# ---------------------------------------------------------------------------
+# SetLive market prices (v1.3) — gold + dollar for the app's Live bar.
+#
+# Docs: "Myanmar gold, world gold, foreign currency and petrol prices.
+# Every plan, Free included, gets the latest quotes with up/down deltas
+# and the currency converter". GET /market-prices returns the latest
+# Myanmar gold grades, world gold, every currency and the four fuels of
+# one petrol region in a single call; each item carries the series
+# descriptor, the newest quote with up/down deltas and a stale flag.
+# GET /market-prices/gold is the Myanmar-gold-only call (MMK per
+# kyattha, grades 16 Pe Ye / 15 Pe Ye / New 16 / New 15, buy/sell +
+# deltas); GET /market-prices/currencies the currency-only call.
+#
+# The exact /market-prices response shape is NOT yet verified from a
+# live call (never call SetLive keyless — the WAF blocks it), so the
+# parser below tries several layouts and never crashes; the first real
+# response at deploy time settles it. Prices move slowly: fetch 3x/day
+# (08:00, 12:00, 16:00 Yangon, ~90 calls/month). A failed fetch keeps
+# serving the last cached values; a failed slot retries at most once an
+# hour so a broken endpoint cannot burn credits.
+# ---------------------------------------------------------------------------
+SETLIVE_PRICES_URL = "https://setlive.myanmarnode.com/api/v1/market-prices"
+PRICE_SLOTS = ("0800", "1200", "1600")   # Yangon HHMM
+PRICE_FETCH_RETRY_SECONDS = 3600
+GOLD_GRADE_PREFERENCE = ("16peye", "16_peye", "16-peye", "16", "new16",
+                         "15peye", "15_peye", "15-peye", "15", "new15")
+
+
+def fetch_setlive_prices(key, timeout=10):
+    """GET /market-prices. Same (parsed, error, code) triple as
+    fetch_setlive; never raises, never logs the key."""
+    return fetch_setlive_json(SETLIVE_PRICES_URL, key, timeout=timeout)
+
+
+def _price_number(value):
+    """Parse a price that may arrive as a number or a string with
+    commas/spaces ("5,420.00", "7,650,000"). Returns float or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            f = float(value)
+        except Exception:
+            return None
+        return f if f > 0 else None
+    if isinstance(value, str):
+        v = value.strip().replace(",", "").replace(" ", "")
+        if not v:
+            return None
+        try:
+            f = float(v)
+        except ValueError:
+            return None
+        return f if f > 0 else None
+    return None
+
+
+def _price_field(item, keys):
+    """Read a numeric field from an item dict, also looking one level
+    into nested quote dicts ("quote", "latest", "newest", "newest_quote")."""
+    if not isinstance(item, dict):
+        return None
+    for key in keys:
+        v = _price_number(item.get(key))
+        if v is not None:
+            return v
+    for nest in ("quote", "latest", "newest", "newest_quote", "data"):
+        sub = item.get(nest)
+        if isinstance(sub, dict):
+            for key in keys:
+                v = _price_number(sub.get(key))
+                if v is not None:
+                    return v
+    return None
+
+
+def _price_item_code(item):
+    """The identifying code/name of a price item, lowercased, or ''."""
+    if not isinstance(item, dict):
+        return ""
+    for key in ("code", "series_code", "series", "name", "grade", "currency"):
+        v = item.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip().lower()
+    return ""
+
+
+def _pick_gold_item(container):
+    """Pick the headline Myanmar gold item: 16 Pe Ye preferred, then any
+    other grade. container may be a list of items or a dict keyed by
+    grade code. Returns the item dict or None."""
+    items = []
+    if isinstance(container, list):
+        items = [i for i in container if isinstance(i, dict)]
+    elif isinstance(container, dict):
+        # {"16peye": {...}, "15peye": {...}} or {"items": [...]}
+        nested = container.get("items")
+        if isinstance(nested, list):
+            items = [i for i in nested if isinstance(i, dict)]
+        else:
+            for code, sub in container.items():
+                if isinstance(sub, dict):
+                    merged = dict(sub)
+                    merged.setdefault("code", code)
+                    items.append(merged)
+    if not items:
+        return None
+    for pref in GOLD_GRADE_PREFERENCE:
+        needle = pref.replace("_", "").replace("-", "")
+        for item in items:
+            code = _price_item_code(item).replace("_", "").replace("-", "").replace(" ", "")
+            if needle and needle in code:
+                return item
+    return items[0]
+
+
+def _pick_currency_item(container, want="usd"):
+    """Pick one currency item by code from a list or a code-keyed dict."""
+    items = []
+    if isinstance(container, list):
+        items = [i for i in container if isinstance(i, dict)]
+    elif isinstance(container, dict):
+        nested = container.get("items")
+        if isinstance(nested, list):
+            items = [i for i in nested if isinstance(i, dict)]
+        else:
+            for code, sub in container.items():
+                if isinstance(sub, dict):
+                    merged = dict(sub)
+                    merged.setdefault("code", code)
+                    items.append(merged)
+                elif isinstance(sub, (int, float, str)):
+                    items.append({"code": code, "rate": sub})
+    for item in items:
+        if _price_item_code(item) == want:
+            return item
+    return None
+
+
+def extract_prices(root):
+    """Pull headline gold + USD/MMK out of a /market-prices response.
+    Returns {"gold": {"grade", "buy", "sell"} | None,
+             "usd_mmk": float | None}. Never raises; missing pieces are
+    None (the caller serves cached values instead)."""
+    out = {"gold": None, "usd_mmk": None}
+    try:
+        if not isinstance(root, dict):
+            return out
+        if root.get("result") == 0:
+            return out  # error shape
+        data = root.get("data")
+        if not isinstance(data, dict):
+            data = root
+
+        # --- Gold: myanmar_gold, gold, or a generic items list. ---
+        gold_item = None
+        for key in ("myanmar_gold", "gold", "myanmarGold"):
+            if key in data:
+                gold_item = _pick_gold_item(data.get(key))
+                if gold_item is not None:
+                    break
+        if gold_item is None:
+            items = data.get("items")
+            if isinstance(items, list):
+                gold_items = [i for i in items if isinstance(i, dict)
+                              and ("gold" in _price_item_code(i)
+                                   or (i.get("kind") or i.get("type") or "")
+                                   .lower().find("gold") >= 0)]
+                if gold_items:
+                    gold_item = _pick_gold_item(gold_items)
+        if gold_item is not None:
+            buy = _price_field(gold_item, ("buy", "buy_price", "buy_rate", "bid"))
+            sell = _price_field(gold_item, ("sell", "sell_price", "sell_rate", "ask"))
+            if sell is None:
+                sell = _price_field(gold_item, ("price", "rate", "value", "mid"))
+            if buy is None:
+                buy = _price_field(gold_item, ("price", "rate", "value", "mid"))
+            grade = gold_item.get("code") or gold_item.get("name") or gold_item.get("grade")
+            if not isinstance(grade, str) or not grade.strip():
+                grade = None
+            if buy is not None or sell is not None:
+                out["gold"] = {"grade": grade, "buy": buy, "sell": sell}
+
+        # --- USD/MMK: currencies, currency, or a generic items list. ---
+        usd_item = None
+        for key in ("currencies", "currency", "exchange_rates", "rates"):
+            if key in data:
+                usd_item = _pick_currency_item(data.get(key), "usd")
+                if usd_item is not None:
+                    break
+        if usd_item is None:
+            items = data.get("items")
+            if isinstance(items, list):
+                for i in items:
+                    if isinstance(i, dict) and _price_item_code(i) == "usd":
+                        usd_item = i
+                        break
+        if usd_item is not None:
+            # The buy rate is the standard USD/MMK quote; fall back to
+            # mid / rate / value / sell when a side is missing.
+            usd = _price_field(usd_item, ("buy", "buy_price", "buy_rate", "bid"))
+            if usd is None:
+                usd = _price_field(usd_item, ("mid", "rate", "value", "price"))
+            if usd is None:
+                usd = _price_field(usd_item, ("sell", "sell_price", "sell_rate", "ask"))
+            out["usd_mmk"] = usd
+        if out["usd_mmk"] is None:
+            # Flat layout: data["usd"] / data["usd_mmk"] as a bare number.
+            for key in ("usd_mmk", "usd", "dollar", "USD"):
+                v = _price_number(data.get(key))
+                if v is not None:
+                    out["usd_mmk"] = v
+                    break
+    except Exception:
+        pass
+    return out
+
+
+def prices_slot_due(now, prices_state, last_failed_epoch=0.0):
+    """Which price slot (HHMM) is due right now, or None. A slot is due
+    once its time has passed today and it has not been fetched yet
+    today. After a failed fetch, the same slot retries at most once an
+    hour. prices_state is state["prices"] (date, slots_done, ...)."""
+    today = fmt_date(now)
+    if prices_state.get("date") != today:
+        done = set()
+    else:
+        done = set(prices_state.get("slots_done") or [])
+    now_hhmm = "%02d%02d" % (now.hour, now.minute)
+    for slot in PRICE_SLOTS:
+        if slot in done:
+            continue
+        if now_hhmm < slot:
+            continue
+        if last_failed_epoch and (time.time() - last_failed_epoch) < PRICE_FETCH_RETRY_SECONDS:
+            return None
+        return slot
+    return None
+
+
+def prices_response(state):
+    """Build the /api/prices payload from state. Never crashes; missing
+    values are null (the app shows '--')."""
+    try:
+        prices = state.get("prices") or {}
+        gold = prices.get("gold") or {}
+        return {
+            "date": prices.get("date") or fmt_date(now_yangon()),
+            "gold": {
+                "grade": gold.get("grade"),
+                "kyattha_mmk_buy": gold.get("buy"),
+                "kyattha_mmk_sell": gold.get("sell"),
+            },
+            "usd_mmk": prices.get("usd_mmk"),
+            "updatedAt": prices.get("updatedAt"),
+        }
+    except Exception:
+        return {"date": fmt_date(now_yangon()),
+                "gold": {"grade": None, "kyattha_mmk_buy": None,
+                         "kyattha_mmk_sell": None},
+                "usd_mmk": None, "updatedAt": None}
 
 
 # ---------------------------------------------------------------------------
@@ -915,6 +1414,8 @@ def empty_state():
             "slots": {},
             "history3d": [],
             "glo_cached": None,
+            "prices": {"date": None, "slots_done": [], "gold": None,
+                       "usd_mmk": None, "updatedAt": None},
             "setlive": {"month": None, "calls": 0, "warned": False}}
 
 
@@ -928,6 +1429,8 @@ def load_state(path):
         state.setdefault("slots", {})
         state.setdefault("history3d", [])
         state.setdefault("glo_cached", None)
+        state.setdefault("prices", {"date": None, "slots_done": [], "gold": None,
+                                   "usd_mmk": None, "updatedAt": None})
         state.setdefault("setlive", {"month": None, "calls": 0, "warned": False})
         return state
     except Exception:
@@ -1005,6 +1508,21 @@ class Scheduler:
         self.setlive_auth_failed = False
         self.setlive_last_poll = {}  # "YYYY-MM-DD/key" -> epoch seconds
         self.setlive_done = {}       # "YYYY-MM-DD/key" -> True once applied
+        # SetLive 3D (v1.3): phase + poll gating live in memory only; a
+        # restart just re-polls once, which is harmless.
+        self.setlive_3d_last_poll = 0.0
+        self.setlive_3d_phase = None
+        self.setlive_3d_polls = {}   # "YYYY-MM-DD" -> count (cap 20/day)
+        self.setlive_3d_exhausted = False  # True once the 16:00 cutoff hit
+        self.setlive_3d_daily_checked = None  # date of the last non-draw-day check
+        # Per-feature auth failures (v1.3): a 401/403 on the 3D or prices
+        # endpoint disables ONLY that feature. The shared flag below is
+        # set only by the 2D endpoint (the key check); a bad key stops
+        # everything, a plan-gated endpoint must not kill the 2D override.
+        self.setlive_3d_auth_failed = False
+        self.prices_auth_failed = False
+        # Market prices (v1.3): last failed fetch, for the 1-hour retry gate.
+        self.prices_last_failed = 0.0
         if self.setlive_key:
             log("SetLive enabled (key configured)")
         else:
@@ -1048,6 +1566,102 @@ class Scheduler:
             self.setlive_done["%s/%s" % (today, key)] = True
             return True
         return True  # charged call happened even if nothing was recorded
+
+    def _setlive_3d_due(self, now, now_minutes):
+        """True when a SetLive 3D poll is due right now (draw day, result
+        not stored yet). Nothing before 14:00; one phase check per hour
+        14:00-14:30; every 5 min from 14:30 while drawing/delayed (or
+        unknown once past 15:00, when the window should have opened).
+        Capped at SETLIVE_3D_MAX_POLLS_PER_DAY per day."""
+        if now_minutes < SETLIVE_3D_DRAW_START_HOUR * 60:
+            return False
+        today = fmt_date(now)
+        if self.setlive_3d_polls.get(today, 0) >= SETLIVE_3D_MAX_POLLS_PER_DAY:
+            return False
+        if now_minutes < 14 * 60 + 30:
+            interval = SETLIVE_3D_IDLE_INTERVAL_SECONDS
+        elif self.setlive_3d_phase in ("drawing", "delayed"):
+            interval = SETLIVE_3D_DRAWING_INTERVAL_SECONDS
+        elif self.setlive_3d_phase == "upcoming" and now_minutes < 15 * 60:
+            interval = SETLIVE_3D_IDLE_INTERVAL_SECONDS
+        else:
+            interval = SETLIVE_3D_DRAWING_INTERVAL_SECONDS
+        return time.time() - self.setlive_3d_last_poll >= interval
+
+    def _poll_setlive_3d(self, now):
+        """One SetLive 3D poll. Records today's draw when stored, logs
+        the phase otherwise. Returns True when the state changed (or a
+        charged call happened, so the count is persisted). A bad key
+        disables SetLive for the process."""
+        today = fmt_date(now)
+        self.setlive_3d_last_poll = time.time()
+        self.setlive_3d_polls[today] = self.setlive_3d_polls.get(today, 0) + 1
+        payload, err, code = fetch_setlive_3d(self.setlive_key)
+        if err is not None:
+            if code in (401, 403):
+                self.setlive_3d_auth_failed = True
+                log("SetLive 3D disabled: %s (3D only; 2D/prices keep running)" % err)
+            else:
+                log("SetLive 3D poll failed: %s" % err)
+            return True  # count nothing (no charged call), but persist state
+        note_setlive_call(self.state, now, "3D latest")
+        ext = extract_setlive_3d(payload)
+        if ext.get("phase") is not None:
+            self.setlive_3d_phase = ext["phase"]
+        if ext.get("draw_date") is None or ext.get("first_prize") is None:
+            log("SetLive 3D: no result yet (phase %s)"
+                % (ext.get("phase") or "unknown"))
+            return True
+        if record_3d_from_setlive(self.state, ext, now):
+            log("3D: SetLive first prize %s (last3 %s) for %s (phase %s)"
+                % (ext["first_prize"], ext.get("last3") or ext["first_prize"][-3:],
+                   ext["draw_date"], ext.get("phase") or "?"))
+            return True
+        log("SetLive 3D: %s already stored (phase %s)"
+            % (ext["draw_date"], ext.get("phase") or "?"))
+        return True
+
+    def _poll_prices(self, now, slot):
+        """One SetLive market-prices fetch for the given slot (HHMM).
+        Success updates state["prices"] and marks the slot done; failure
+        keeps the last cached values and arms the 1-hour retry gate.
+        Returns True when the state changed."""
+        payload, err, code = fetch_setlive_prices(self.setlive_key)
+        if err is not None:
+            if code in (401, 403):
+                self.prices_auth_failed = True
+                log("SetLive prices disabled: %s (prices only; 2D/3D keep running)" % err)
+            else:
+                log("SetLive prices fetch failed for slot %s: %s" % (slot, err))
+            self.prices_last_failed = time.time()
+            return False
+        note_setlive_call(self.state, now, "prices %s" % slot)
+        ext = extract_prices(payload)
+        today = fmt_date(now)
+        prices = self.state.setdefault("prices", {"date": None, "slots_done": [],
+                                                  "gold": None, "usd_mmk": None,
+                                                  "updatedAt": None})
+        if prices.get("date") != today:
+            prices["date"] = today
+            prices["slots_done"] = []
+        if ext.get("gold") is not None:
+            prices["gold"] = ext["gold"]
+        if ext.get("usd_mmk") is not None:
+            prices["usd_mmk"] = ext["usd_mmk"]
+        if ext.get("gold") is None and ext.get("usd_mmk") is None:
+            log("SetLive prices slot %s: no gold/USD in the answer, kept cache" % slot)
+            self.prices_last_failed = time.time()
+            return False
+        prices["updatedAt"] = fmt_dt(now)
+        if slot not in (prices.get("slots_done") or []):
+            prices.setdefault("slots_done", []).append(slot)
+        gold = prices.get("gold") or {}
+        log("prices slot %s: gold %s %s / USD %s"
+            % (slot,
+               gold.get("grade") or "?",
+               format(gold["sell"], ",.0f") if gold.get("sell") else "--",
+               format(prices["usd_mmk"], ",.0f") if prices.get("usd_mmk") else "--"))
+        return True
 
     def cycle(self):
         now = now_yangon()
@@ -1118,9 +1732,24 @@ class Scheduler:
                 self.setlive_last_poll[stamp] = time.time()
                 changed = self._poll_setlive(key, today, now) or changed
 
-        # 3. GLO 3D: on draw days after 14:30 poll every cycle until frozen;
-        # otherwise check every 15 minutes (fetch_and_freeze no-ops when cached).
-        if is_draw_pending(now) and not has_current_period_result(self.state, now):
+        # 3. 3D (v1.3): SetLive is PRIMARY on draw days; the GLO scrape
+        # is only the fallback (16:00 cutoff, or no key / auth failed).
+        # Non-draw days and the backfill keep the v1.2 GLO cadence.
+        now_minutes = now.hour * 60 + now.minute
+        is_draw_day = now.day in (1, 16)
+        if (is_draw_day and not has_current_period_result(self.state, now)
+                and self.setlive_key and not self.setlive_auth_failed
+                and not self.setlive_3d_auth_failed):
+            if now_minutes >= SETLIVE_3D_FALLBACK_CUTOFF_MINUTES:
+                if not self.setlive_3d_exhausted:
+                    log("3D: no SetLive result by 16:00, falling back to GLO scrape")
+                    self.setlive_3d_exhausted = True
+                fetch_and_freeze(self.state, now)
+                changed = True
+                self.last_glo_check = time.time()
+            elif self._setlive_3d_due(now, now_minutes):
+                changed = self._poll_setlive_3d(now) or changed
+        elif is_draw_pending(now) and not has_current_period_result(self.state, now):
             fetch_and_freeze(self.state, now)
             changed = True
             self.last_glo_check = time.time()
@@ -1128,6 +1757,27 @@ class Scheduler:
             fetch_and_freeze(self.state, now)
             changed = True
             self.last_glo_check = time.time()
+
+        # 3b. SetLive 3D catch-up on non-draw days (v1.3): at most ONE
+        # check per day, only when the current period's result is missing
+        # from history (e.g. the server was down on the draw day). The
+        # GLO backfill above already covers most misses without credits.
+        if (not is_draw_day and self.setlive_key and not self.setlive_auth_failed
+                and not self.setlive_3d_auth_failed
+                and not has_current_period_result(self.state, now)
+                and self.setlive_3d_daily_checked != today
+                and now_minutes >= 8 * 60):
+            self.setlive_3d_daily_checked = today
+            changed = self._poll_setlive_3d(now) or changed
+
+        # 4. Market prices (v1.3): 3x/day (08:00 / 12:00 / 16:00 Yangon),
+        # cached in state.json, served from /api/prices. No key -> skip.
+        if (self.setlive_key and not self.setlive_auth_failed
+                and not self.prices_auth_failed):
+            slot = prices_slot_due(now, self.state.get("prices") or {},
+                                   self.prices_last_failed)
+            if slot is not None:
+                changed = self._poll_prices(now, slot) or changed
 
         if changed:
             with _state_lock:
@@ -1181,7 +1831,12 @@ def make_handler(scheduler):
                     "slots": {k: day_slots.get(k) for k in SLOT_KEYS},
                 })
             elif path == "/api/3d":
-                self._send_json(200, {"history": state.get("history3d", [])})
+                self._send_json(200, {
+                    "history": state.get("history3d", []),
+                    "liveBarThai": live_bar_thai(state, now_yangon()),
+                })
+            elif path == "/api/prices":
+                self._send_json(200, prices_response(state))
             else:
                 self._send_json(404, {"error": "not found"})
 
