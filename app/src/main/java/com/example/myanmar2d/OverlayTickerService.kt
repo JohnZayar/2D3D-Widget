@@ -40,6 +40,15 @@ import kotlinx.coroutines.withContext
  * (server /api/3d "liveBarThai" decides when known, else the local
  * frozen-cache rule).
  *
+ * v1.4.10: the slot numbers are server-driven too (GET /api/slots,
+ * refreshed at most every 5 min) — opening slots (09:30, 14:00) show
+ * the SetLive Internet number once the server's override lands, "--"
+ * before that; the local tick capture is never shown as an opening
+ * number (Po, Dec 2: the bar showed the 09:30 tick 12 while the real
+ * numbers were Modern 26 / Internet 11). Closing slots (12:01, 16:30)
+ * show the server's tick, local tick only as fallback when the server
+ * is unreachable.
+ *
  * Requires the "Display over other apps" permission, which the user must
  * grant manually from Settings (Android does not allow requesting it via
  * a normal runtime dialog) - see [MainActivity] for the permission flow.
@@ -71,6 +80,13 @@ class OverlayTickerService : Service() {
     private var serverThaiKnown = false
     private var serverThaiFetchedAtMs = 0L
     private var serverThaiFailedAtMs = 0L
+    // v1.4.10: server slot numbers (GET /api/slots), refreshed at most
+    // every 5 minutes like prices/Thai. The cache is date-keyed: slots
+    // are per-day, so a cache from a previous day must never be used.
+    private var cachedServerSlots: Map<String, ServerApi.ServerSlot>? = null
+    private var cachedServerSlotsDate: String? = null
+    private var serverSlotsFetchedAtMs = 0L
+    private var serverSlotsFailedAtMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -263,6 +279,62 @@ class OverlayTickerService : Service() {
     }
 
     /**
+     * v1.4.10: refresh the server's slot numbers (GET /api/slots) at most
+     * every 5 minutes, like prices/Thai. A failed refresh keeps the last
+     * good values for the same date (or nothing); a cache from another
+     * date is discarded and refetched immediately — slots are per-day.
+     */
+    private suspend fun refreshServerSlotsIfStale(today: String) {
+        if (cachedServerSlotsDate != today) {
+            cachedServerSlots = null
+            cachedServerSlotsDate = today
+            serverSlotsFetchedAtMs = 0L
+            serverSlotsFailedAtMs = 0L
+        }
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - serverSlotsFetchedAtMs < SERVER_SLOTS_REFRESH_MS) return
+        if (serverSlotsFailedAtMs > 0 && nowMs - serverSlotsFailedAtMs < SERVER_SLOTS_REFRESH_MS) return
+        val fetched = ServerApi.fetchSlots(today)
+        if (fetched != null) {
+            cachedServerSlots = fetched
+            serverSlotsFetchedAtMs = nowMs
+        } else {
+            serverSlotsFailedAtMs = nowMs
+        }
+    }
+
+    /**
+     * v1.4.10: what the Live bar shows for one slot. Server-first, same
+     * rule as the in-app cards since v1.4.9:
+     * - Opening slots (09:30, 14:00): the server slot's SetLive Internet
+     *   number, but ONLY once the server says source is "setlive" or
+     *   "setlive-history" — before the override lands the answer is
+     *   "--". The server's "2d" on a tick-only opening slot is the tick
+     *   capture, so it must never be used here (Po, Dec 2: the bar
+     *   showed the 09:30 tick 12 while the real numbers were Modern 26
+     *   / Internet 11).
+     * - Closing slots (12:01, 16:30): the server slot's "2d", which IS
+     *   the tick capture and the answer. If the server has no record
+     *   (fetch failed), the local HistoryStore tick is the fallback —
+     *   the tick is the closing number.
+     * - No server record and no fallback: "--".
+     */
+    private fun serverSlotText(today: String, key: String, opening: Boolean): String {
+        val server = if (cachedServerSlotsDate == today) cachedServerSlots?.get(key) else null
+        if (opening) {
+            if (server?.source == "setlive" || server?.source == "setlive-history") {
+                server.setlive2d?.let { return it }
+            }
+            return "--"
+        }
+        server?.twoD?.let { return it }
+        HistoryStore.getSlot(applicationContext, today, key)?.let {
+            return calculate2D(it.set, it.value)
+        }
+        return "--"
+    }
+
+    /**
      * Po's exact format (Dec 1): "ယနေ့ ရွှေဈေး <gold> , ဒေါ်လာဈေး <dollar>"
      * — gold first (MMK per kyattha, 16 Pe Ye headline grade), dollar
      * second (MMK per USD), "--" for a value with no data yet.
@@ -300,14 +372,15 @@ class OverlayTickerService : Service() {
         val dateFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
         val nowCal = NetworkTime.now()
         val today = dateFmt.format(nowCal.time)
-        val slot0930 = HistoryStore.getSlot(applicationContext, today, HistoryStore.SLOT_0930)
-        val slot1400 = HistoryStore.getSlot(applicationContext, today, HistoryStore.SLOT_1400)
-        val slot1201 = HistoryStore.getSlot(applicationContext, today, HistoryStore.SLOT_1201)
-        val slot1630 = HistoryStore.getSlot(applicationContext, today, HistoryStore.SLOT_1630)
-        val slot0930Text = slot0930?.let { calculate2D(it.set, it.value) } ?: "--"
-        val slot1400Text = slot1400?.let { calculate2D(it.set, it.value) } ?: "--"
-        val slot1201Text = slot1201?.let { calculate2D(it.set, it.value) } ?: "--"
-        val slot1630Text = slot1630?.let { calculate2D(it.set, it.value) } ?: "--"
+        refreshServerSlotsIfStale(today)
+        // v1.4.10: slot numbers are server-driven (same rule as the
+        // in-app cards since v1.4.9) — the local HistoryStore tick is
+        // never shown for an opening slot; it survives only as the
+        // closing-slot fallback when the server is unreachable.
+        val slot0930Text = serverSlotText(today, HistoryStore.SLOT_0930, opening = true)
+        val slot1400Text = serverSlotText(today, HistoryStore.SLOT_1400, opening = true)
+        val slot1201Text = serverSlotText(today, HistoryStore.SLOT_1201, opening = false)
+        val slot1630Text = serverSlotText(today, HistoryStore.SLOT_1630, opening = false)
 
         val nowSeconds = MarketSchedule.secondsSinceMidnight(
             nowCal.get(java.util.Calendar.HOUR_OF_DAY),
@@ -417,6 +490,8 @@ class OverlayTickerService : Service() {
         // most every 5 minutes (the ticker rebuilds every 10 s).
         const val PRICES_REFRESH_MS = 5 * 60 * 1000L
         const val SERVER_THAI_REFRESH_MS = 5 * 60 * 1000L
+        // v1.4.10: server slot numbers refresh at most every 5 minutes too.
+        const val SERVER_SLOTS_REFRESH_MS = 5 * 60 * 1000L
 
         private const val PREFS_NAME = "myanmar2d_settings"
         private const val KEY_ENABLED = "overlay_bar_enabled"

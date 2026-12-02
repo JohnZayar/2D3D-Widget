@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.myanmar2d"
         minSdk = 24
         targetSdk = 34
-        versionCode = 23
-        versionName = "1.4.9"
+        versionCode = 24
+        versionName = "1.4.10"
     }
 
     buildTypes {
