@@ -419,9 +419,11 @@ private data class CapturedSlot(
     // v1.4.5: kalock-style opening-slot numbers (server v1.2 / SetLive).
     // modern2d = SetLive modern_* ("--" in the UI until the server's
     // SetLive poll records it). internet2d = SetLive internet_* once
-    // source == "setlive" (v1.4.7: or "setlive-history"); null otherwise,
-    // so the UI falls back to the slot's own 2d (the tick capture) until
-    // the override arrives. Local captures pass null for both. No TW —
+    // source == "setlive" (v1.4.7: or "setlive-history"); null otherwise.
+    // v1.4.9: Internet is "--" while internet2d is null — the tick
+    // capture is NEVER shown as Internet (Po, Dec 2: the 09:30 tick 12
+    // was shown as Internet while the real numbers were Modern 26 /
+    // Internet 11). Local captures pass null for both. No TW —
     // TW is the Taiwan SET number from a different site; SetLive has no
     // TW field (Po, Dec 1 13:27).
     val modern2d: String? = null,
@@ -431,8 +433,8 @@ private data class CapturedSlot(
         ?: if (set != null && value != null) calculate2D(set, value) else "--"
     /** What the opening-slot card shows as Modern ("--" when unknown). */
     val modernText: String get() = modern2d ?: "--"
-    /** What the opening-slot card shows as Internet (tick 2d until SetLive overrides). */
-    val internetText: String get() = internet2d ?: twoD
+    /** What the opening-slot card shows as Internet ("--" until the SetLive override lands — v1.4.9: never the tick). */
+    val internetText: String get() = internet2d ?: "--"
 }
 
 private data class LivePreview(
@@ -614,7 +616,8 @@ private fun HomeScreen(
                         // Internet is the SetLive value once the server
                         // says source == "setlive" (v1.4.7: or
                         // "setlive-history"); while tick-only it stays
-                        // null and the card shows the tick 2d.
+                        // null and the card shows "--" (v1.4.9 — never
+                        // the tick as Internet, Po Dec 2).
                         modern2d = serverSlot.modern2d,
                         internet2d = if (serverSlot.source == "setlive" || serverSlot.source == "setlive-history") serverSlot.setlive2d else null
                     )
@@ -915,9 +918,10 @@ private fun SlotCard(
             if (compact) {
                 // v1.4.5: opening slots show Modern + Internet kalock-style
                 // (no TW — TW is the Taiwan SET number, a different site;
-                // Po left it out). Modern is "--" until the server's
-                // SetLive poll records it; Internet is the tick capture
-                // until SetLive overrides it. No capture yet: "--" / "--".
+                // Po left it out). Modern and Internet are both "--"
+                // until the server's SetLive poll records them (v1.4.9:
+                // the tick capture is never shown as Internet — Po, Dec 2).
+                // No capture yet: "--" / "--".
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                     LabeledValue("Modern", slot?.modernText ?: "--", valueColor = Color(0xFFFFEB3B), big = true)
                     LabeledValue("Internet", slot?.internetText ?: "--", valueColor = Color(0xFFFFEB3B), big = true)

@@ -42,7 +42,9 @@ import java.net.URL
  *                      included when it has modern_2d or setlive_2d;
  *                      anything else without set/value is skipped. The
  *                      displayed Internet number is setlive_2d when
- *                      source is "setlive" or "setlive-history".
+ *                      source is "setlive" or "setlive-history"; before
+ *                      the override lands it shows "--" (v1.4.9 — the
+ *                      tick is never shown as Internet, Po Dec 2).
  *   GET /api/3d    -> {"history": [{"date": "2026-11-16",
  *                      "firstPrize": "645654", "last3": "654"}],
  *                      "liveBarThai": "645654"} (newest first)
