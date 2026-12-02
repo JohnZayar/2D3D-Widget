@@ -140,7 +140,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 
 # ---------------------------------------------------------------------------
 # Time. Yangon (UTC+6:30) and Bangkok (UTC+7) have no DST, so fixed offsets
@@ -904,8 +904,10 @@ def apply_setlive_history_fill(state, date, key, internet, modern, now):
 # first prize 272375". The old GLO-primary code (fast-poll from 14:30)
 # would have caught it ~15:17-15:18, inside Po's 15:20 deadline.
 #
-# Polling plan (v1.3.4, draw days, 1st/16th): GLO fast portals every
-# cycle (30 s) from 14:30 until the first prize is stored. SetLive is
+# Polling plan (v1.3.4, draw days, 1st/16th; v1.3.5: the live cycle
+# is 7 s, so the fast portals are gated to at most every 30 s —
+# see last_glo_fast_check in cycle step 3): GLO fast portals from
+# 14:30 until the first prize is stored. SetLive is
 # polled ONLY from 16:00, and only while GLO still has nothing — its
 # existing gate (_setlive_3d_due: 5-min cadence once past 15:00 with
 # unknown phase; the 14:00-14:30 hourly phase check no longer runs,
@@ -1936,11 +1938,16 @@ def is_new_session_data(set_value, value, baseline):
 # Scheduler: one poll cycle every POLL_SECONDS.
 # ---------------------------------------------------------------------------
 class Scheduler:
-    def __init__(self, state_path, poll_seconds=30, setlive_key=None):
+    def __init__(self, state_path, poll_seconds=7, setlive_key=None):
         self.state_path = state_path
         self.poll_seconds = poll_seconds
         self.state = load_state(state_path)
         self.last_glo_check = 0.0
+        # v1.3.5: the live cycle is 7 s now, but the Thai fast portals
+        # stay at most every 30 s — the draw-day fast branch below is
+        # gated on this (sim-clock, now_yangon) so the portal load
+        # does not 4x. None = never checked yet.
+        self.last_glo_fast_check = None
         # SetLive (v1.2): explicit key wins (tests), else key file / env.
         # No key -> the server runs exactly like v1.1 (tick-only).
         self.setlive_key = setlive_key if setlive_key is not None else load_setlive_key()
@@ -2306,16 +2313,18 @@ class Scheduler:
         # proved SetLive /threed-result-latest never delivers in time
         # (still serving the old Nov 16 draw at 15:57, phase absent),
         # while the GLO fast portals had 272375 at 16:00:08. The fast
-        # portals are polled every cycle (30 s) from 14:30 until the
-        # first prize is stored; SetLive is only the fallback, polled
-        # from 16:00 while GLO still has nothing, on its existing
-        # schedule (_setlive_3d_due: 5-min cadence once past 15:00
-        # with unknown phase) under the 20/day cap — the two sources
-        # run in parallel after 16:00 and the first stored result
-        # wins. A stored result ends all 3D polling for the day; the
-        # 15-min GLO cadence below still confirms it via POST (fills
-        # last2). Non-draw days and the backfill keep the v1.2 GLO
-        # cadence.
+        # portals are polled at most every 30 s from 14:30 until the
+        # first prize is stored — v1.3.5 gates them on
+        # last_glo_fast_check because the live cycle is 7 s now and
+        # the portals must not be hit ~4x as often; SetLive is only
+        # the fallback, polled from 16:00 while GLO still has nothing,
+        # on its existing schedule (_setlive_3d_due: 5-min cadence once
+        # past 15:00 with unknown phase) under the 20/day cap — the
+        # two sources run in parallel after 16:00 and the first stored
+        # result wins. A stored result ends all 3D polling for the
+        # day; the 15-min GLO cadence below still confirms it via POST
+        # (fills last2). Non-draw days and the backfill keep the v1.2
+        # GLO cadence.
         now_minutes = now.hour * 60 + now.minute
         is_draw_day = now.day in (1, 16)
         # Fresh flag each draw day: the 16:00 fallback line must print
@@ -2327,10 +2336,18 @@ class Scheduler:
             self.setlive_3d_exhausted = False
         if is_draw_day and not has_current_period_result(self.state, now):
             if is_draw_pending(now):
-                # GLO primary: fast portals every cycle from 14:30.
-                fetch_and_freeze(self.state, now)
-                changed = True
-                self.last_glo_check = time.time()
+                # v1.3.5 gate: the live cycle is 7 s, but the fast
+                # portals stay at most every 30 s (sim-clock, so the
+                # mocked now_yangon in tests drives it too). Without
+                # this the portal load would rise ~4x.
+                if (self.last_glo_fast_check is None
+                        or (now - self.last_glo_fast_check).total_seconds() >= 30):
+                    # GLO primary: fast portals at most every 30 s
+                    # from 14:30.
+                    fetch_and_freeze(self.state, now)
+                    changed = True
+                    self.last_glo_check = time.time()
+                    self.last_glo_fast_check = now
             # SetLive fallback (v1.3.4): from 16:00, only while GLO
             # still has nothing. Re-checks the stored result because
             # the GLO branch above may just have stored it — in that
@@ -2439,7 +2456,7 @@ def main():
     ap = argparse.ArgumentParser(description="my2d-server — Myanmar 2D server fetcher")
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--state", default="/root/my2d-server/state.json")
-    ap.add_argument("--poll-seconds", type=int, default=30)
+    ap.add_argument("--poll-seconds", type=int, default=7)
     ap.add_argument("--once", action="store_true",
                     help="run one poll cycle (live + captures + GLO) then exit")
     args = ap.parse_args()

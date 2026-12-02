@@ -1,9 +1,9 @@
-# my2d-server v1.3.4 — Myanmar 2D server fetcher (for app v1.4.7+)
+# my2d-server v1.3.5 — Myanmar 2D server fetcher (for app v1.4.7+)
 
 Server-side fetcher for the Myanmar 2D app. It runs on Outline-1 and does
 the fetching the phone used to do, on a fixed schedule:
 
-- Live SET index / trading Value, polled every 30 seconds
+- Live SET index / trading Value, polled every 7 seconds
 - The four daily 2D slot captures (09:30 / 12:01 / 14:00 / 16:30 Yangon)
 - Thai GLO 3D history (1st/16th draws, backfilled to ~6 entries)
 - **v1.2:** the two opening slots' displayed 2D comes from the SetLive
@@ -26,6 +26,11 @@ the fetching the phone used to do, on a fixed schedule:
   the 2D poll and the history backfill — the Free plan's 15-min delay
   makes earlier polls pure waste (~400 credits/mo worst, inside the
   Free 500).
+- **v1.3.5:** the live poll cycle is 7 s now (was 30 s — Po, Dec 2:
+  Live seconds lagged ~10 s behind real time). The draw-day GLO fast
+  portals stay at most every 30 s (gated on `last_glo_fast_check`),
+  so the Thai portal load does not rise. No APK change — the app
+  already fetches every 5 s.
 - **v1.3.4:** 3D is back to GLO-primary (see "3D via GLO" below)
   — Dec 1 proved SetLive `/threed-result-latest` never delivers in
   time (still the old Nov 16 draw at 15:57), while GLO had 272375 at
@@ -53,7 +58,7 @@ Python standard library ONLY — no pip packages to install.
 
 ## API
 
-- `GET /api/health` → `{"ok": true, "version": "1.3.4", "time": "..."}`
+- `GET /api/health` → `{"ok": true, "version": "1.3.5", "time": "..."}`
 - `GET /api/live` → `{"set": 1467.12, "value": 54916.64, "updatedAt": "2026-11-30 14:19:30", "date": "2026-11-30"}`
 - `GET /api/slots?date=YYYY-MM-DD` → `{"date": "...", "slots": {"0930": {...}|null, "1201": ..., "1400": ..., "1630": ...}}`
   An opening slot overridden by SetLive carries extra fields:
@@ -264,10 +269,10 @@ Add one record, exactly like the existing `api.23ledger.com` one:
 
 ## Step 2 — Upload + unzip (Termius, host Outline-1)
 
-SFTP-upload `my2d-server-v1.3.4.zip` into `/tmp`
+SFTP-upload `my2d-server-v1.3.5.zip` into `/tmp`
 (Termius may rename it to a UUID name — that is fine).
 **If the file lands in /root instead of /tmp** (the SFTP file browser
-sometimes defaults there), unzip from `/root/my2d-server-v1.3.4.zip`
+sometimes defaults there), unzip from `/root/my2d-server-v1.3.5.zip`
 instead — see the note below.
 
 Then in the terminal, one command at a time:
@@ -289,10 +294,10 @@ Then check the version (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.4", "time": "..."}`. If it
-still says `1.3.2`, the OLD zip was unzipped (check where the new zip
+Expected: `{"ok": true, "version": "1.3.5", "time": "..."}`. If it
+still says `1.3.4`, the OLD zip was unzipped (check where the new zip
 actually landed with `ls -l /root/*.zip /tmp/*.zip` and unzip the
-`my2d-server-v1.3.4.zip` file directly).
+`my2d-server-v1.3.5.zip` file directly).
 
 ## Step 3 — Start it with pm2 (Termius, host Outline-1)
 
@@ -308,7 +313,7 @@ Check it answers (separate command):
 
 curl -s http://127.0.0.1:8091/api/health
 
-Expected: `{"ok": true, "version": "1.3.4", "time": "..."}`
+Expected: `{"ok": true, "version": "1.3.5", "time": "..."}`
 
 Check the live data too (separate command):
 
