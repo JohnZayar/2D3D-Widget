@@ -15,6 +15,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -884,6 +885,23 @@ private fun HomeScreen(
             live = null,
             liveWindowActive = false,
             compact = true
+        )
+        Spacer(Modifier.height(16.dp))
+        // v1.4.11: SetLive attribution — Free plan must show "Data by
+        // SetLive" with a link below displayed SetLive data before
+        // 2027-01-04 (SetLive notice, Dec 5). Small grey, tappable.
+        Text(
+            text = "Data by SetLive",
+            fontSize = 12.sp,
+            color = Color.Gray,
+            modifier = Modifier.clickable {
+                context.startActivity(
+                    android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        Uri.parse("https://setlive.myanmarnode.com")
+                    )
+                )
+            }.padding(8.dp)
         )
         }
 
