@@ -23,6 +23,13 @@ class CaptureAlarmReceiver : BroadcastReceiver() {
                 val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
                 val today = dateFmt.format(NetworkTime.now().time)
 
+                // v1.4.12: closed day — never capture the frozen last
+                // close as today's slot. Still reschedule tomorrow's alarms.
+                if (MarketSchedule.isClosedDayNow(today)) {
+                    AlarmScheduler.scheduleAll(appContext)
+                    return@launch
+                }
+
                 if (HistoryStore.getSlot(appContext, today, slotKey) == null) {
                     // v1.4.2: opening slots (09:30 / 14:00) use the
                     // fresh-stamped fetch only — a stale / transitional

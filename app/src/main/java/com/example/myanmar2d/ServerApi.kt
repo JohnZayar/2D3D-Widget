@@ -78,7 +78,12 @@ object ServerApi {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
 
-    data class ServerLive(val set: Double, val value: Double, val date: String, val time: String)
+    data class ServerLive(
+        val set: Double, val value: Double, val date: String, val time: String,
+        // v1.4.12: server v1.3.6 says today is a closed day (weekend /
+        // SET holiday) — no live number exists; set/value are 0.
+        val closed: Boolean = false
+    )
 
     data class ServerSlot(
         val set: Double?,
@@ -102,6 +107,12 @@ object ServerApi {
     suspend fun fetchLive(): ServerLive? = withContext(Dispatchers.IO) {
         try {
             val root = getJson("/api/live") ?: return@withContext null
+            if (root.optBoolean("closed", false)) {
+                val date = root.optString("date").takeIf { it.isNotBlank() }
+                    ?: return@withContext null
+                MarketSchedule.serverClosedDate = date
+                return@withContext ServerLive(0.0, 0.0, date, "", closed = true)
+            }
             if (root.isNull("set") || root.isNull("value")) return@withContext null
             val set = root.optDouble("set", Double.NaN)
             val value = root.optDouble("value", Double.NaN)

@@ -136,9 +136,16 @@ private fun AppRoot() {
     var isRefreshing by remember { mutableStateOf(false) }
 
     suspend fun refreshLiveDataNow() {
+        // v1.4.12: closed day — no live number, never scrape the frozen
+        // last close.
+        if (MarketSchedule.isWeekendNow()) {
+            livePreview = null
+            return
+        }
         // v1.4.4: server first (its clock-stamped numbers), local scrape fallback.
         ServerApi.fetchLive()?.let { server ->
-            livePreview = LivePreview(server.set, server.value, server.date, server.time)
+            livePreview = if (server.closed) null
+                else LivePreview(server.set, server.value, server.date, server.time)
             return
         }
         when (val result = SettradeRepository.fetchLiveSetIndex()) {
@@ -161,7 +168,14 @@ private fun AppRoot() {
             // existing scrape block at the old 2 s cadence.
             val server = ServerApi.fetchLive()
             if (server != null) {
-                livePreview = LivePreview(server.set, server.value, server.date, server.time)
+                // v1.4.12: closed day — blank Live, no scrape fallback.
+                livePreview = if (server.closed) null
+                    else LivePreview(server.set, server.value, server.date, server.time)
+                delay(5000)
+                continue
+            }
+            if (MarketSchedule.isWeekendNow()) {
+                livePreview = null
                 delay(5000)
                 continue
             }
@@ -512,8 +526,12 @@ private fun rememberPulseAlpha(): Float {
 
 private enum class HeadlinePhase { IDLE_BEFORE_START, LIVE, FROZEN_MORNING, FROZEN_EVENING, PENDING_MORNING, PENDING_EVENING }
 
-/** True only during the two live-trading windows: 9:30-12:01 and 14:00-16:30. */
+/** True only during the two live-trading windows: 9:30-12:01 and 14:00-16:30.
+ *  Never on a closed day (v1.4.12). */
 private fun isMarketLiveNow(nowSeconds: Int): Boolean {
+    if (MarketSchedule.isWeekendNow()) return false
+    val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(NetworkTime.now().time)
+    if (MarketSchedule.serverClosedDate == today) return false
     val morningStart = secondsSinceMidnight(MORNING_START_H, MORNING_START_M, MORNING_START_S)
     val slot1Target = secondsSinceMidnight(SLOT_1_H, SLOT_1_M, SLOT_1_S)
     val reopen = secondsSinceMidnight(REOPEN_H, REOPEN_M, REOPEN_S)
@@ -534,6 +552,9 @@ private fun marketReopenLabel(nowSeconds: Int): String {
 }
 
 private fun currentHeadlinePhase(nowSeconds: Int, slot1: CapturedSlot?, slot2: CapturedSlot?): HeadlinePhase {
+    // v1.4.12: closed day — no live headline, show the idle state.
+    val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(NetworkTime.now().time)
+    if (MarketSchedule.isClosedDayNow(today)) return HeadlinePhase.IDLE_BEFORE_START
     val morningStart = secondsSinceMidnight(MORNING_START_H, MORNING_START_M, MORNING_START_S)
     val slot1Target = secondsSinceMidnight(SLOT_1_H, SLOT_1_M, SLOT_1_S)
     val reopen = secondsSinceMidnight(REOPEN_H, REOPEN_M, REOPEN_S)
@@ -657,6 +678,13 @@ private fun HomeScreen(
             val nowSeconds = secondsSinceMidnight(
                 now.get(Calendar.HOUR_OF_DAY), now.get(Calendar.MINUTE), now.get(Calendar.SECOND)
             )
+
+            // v1.4.12: closed day — never capture the frozen last close
+            // as today's slot (the Dec 12/13 weekend bug, app side).
+            if (MarketSchedule.isClosedDayNow(today)) {
+                delay(1000)
+                continue
+            }
 
             if (slot0930 == null && nowSeconds in slot0930Target..(slot0930Target + CAPTURE_GRACE_SECONDS)) {
                 // v1.4.2: opening slot — fresh-stamped fetch only, so a
