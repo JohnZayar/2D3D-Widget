@@ -53,6 +53,28 @@ object GloRepository {
     private const val ENDPOINT = "https://www.glo.or.th/api/checking/getLotteryResult"
     private val keyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
 
+    // v1.4.13: holiday-shifted draws (mirror of server v1.3.7 DRAW_SHIFTS).
+    // Nominal 1st/16th period -> actual draw date. The Dec 16 2026 draw
+    // moved to Dec 17 (special holiday; SET closed Dec 16) and Jan 1 2027
+    // to Jan 2. Results are stored under the ACTUAL date, matching the
+    // server/SetLive draw_date. Without this the app waits on Dec 16 for
+    // a draw that never happens and shows no live card on Dec 17.
+    private val DRAW_SHIFTS = mapOf(
+        "2026-12-16" to "2026-12-17",
+        "2027-01-01" to "2027-01-02"
+    )
+
+    /** Actual draw date ("yyyy-MM-dd") for a nominal 1st/16th period key. */
+    fun actualDrawKey(nominalKey: String): String = DRAW_SHIFTS[nominalKey] ?: nominalKey
+
+    /** True on the ACTUAL draw date: a shifted-to date counts, the
+     *  nominal date a draw moved away from does not. */
+    fun isDrawDayKey(todayKey: String): Boolean {
+        if (todayKey in DRAW_SHIFTS.values) return true
+        val day = todayKey.substring(8, 10).toIntOrNull() ?: return false
+        return (day == 1 || day == 16) && todayKey !in DRAW_SHIFTS
+    }
+
     // v1.4.2 backfill: a fresh install's history holds at most one entry
     // (the current period). Fill up to this many entries by fetching past
     // draw periods from the GLO endpoint.
@@ -98,8 +120,16 @@ object GloRepository {
         )
     }
 
-    /** "yyyy-MM-dd" key of the draw period (1st/16th) currently in effect. */
-    fun currentPeriodKey(): String = keyFmt.format(currentPeriodCalendar().time)
+    /** "yyyy-MM-dd" key of the draw period currently in effect, as the
+     *  ACTUAL draw date. Before a shifted draw happens (e.g. Dec 16 for
+     *  the Dec 17 draw) the period in effect is still the previous draw. */
+    fun currentPeriodKey(): String {
+        val todayKey = keyFmt.format(Calendar.getInstance().time)
+        val nominal = currentPeriodCalendar()
+        val actual = actualDrawKey(keyFmt.format(nominal.time))
+        if (actual <= todayKey) return actual
+        return actualDrawKey(keyFmt.format(previousPeriodCalendar(nominal).time))
+    }
 
     /**
      * Draw-day rule for the Live bar (Po, Dec 1): on the 1st/16th the bar
@@ -112,8 +142,7 @@ object GloRepository {
      */
     fun liveBarThai(cached: GloDrawResult?, todayKey: String): String {
         if (cached == null) return "------"
-        val day = todayKey.substring(8, 10).toIntOrNull()
-        if ((day == 1 || day == 16) && cached.drawDateKey != todayKey) return ""
+        if (isDrawDayKey(todayKey) && cached.drawDateKey != todayKey) return ""
         return cached.firstPrize
     }
 
@@ -131,8 +160,7 @@ object GloRepository {
      * [hasCurrentPeriodResult] turns true.
      */
     fun isDrawPending(now: Calendar = Calendar.getInstance()): Boolean {
-        val day = now.get(Calendar.DAY_OF_MONTH)
-        if (day != 1 && day != 16) return false
+        if (!isDrawDayKey(keyFmt.format(now.time))) return false
         val minutes = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
         return minutes >= 14 * 60 + 30
     }
@@ -260,8 +288,9 @@ object GloRepository {
      *    periodically and it will pick up the new result automatically once available
      */
     suspend fun fetchAndFreeze(context: Context): FetchResult = withContext(Dispatchers.IO) {
-        val periodCal = currentPeriodCalendar()
-        val periodKey = keyFmt.format(periodCal.time)
+        // v1.4.13: actual draw date (holiday shifts) — on Dec 16 this is
+        // still the Dec 1 period, on Dec 17 it is the Dec 17 draw.
+        val periodKey = currentPeriodKey()
 
         val cached = readCached(context)
         if (cached != null && cached.drawDateKey == periodKey && cached.last2 != null) {
@@ -270,9 +299,9 @@ object GloRepository {
             return@withContext FetchResult.Success(cached)
         }
 
-        val day = "%02d".format(periodCal.get(Calendar.DAY_OF_MONTH))
-        val month = "%02d".format(periodCal.get(Calendar.MONTH) + 1)
-        val year = "%04d".format(periodCal.get(Calendar.YEAR))
+        val day = periodKey.substring(8, 10)
+        val month = periodKey.substring(5, 7)
+        val year = periodKey.substring(0, 4)
 
         // Fast sources (Sanook, Kapook, Thairath - raced in parallel, v1.3.9):
         // they publish the first prize within minutes of the broadcast, while
@@ -407,11 +436,12 @@ object GloRepository {
         var cal = currentPeriodCalendar()
         repeat(BACKFILL_PREVIOUS_PERIODS) {
             cal = previousPeriodCalendar(cal)
-            val periodKey = keyFmt.format(cal.time)
+            // v1.4.13: shifted draws live under their actual date.
+            val periodKey = actualDrawKey(keyFmt.format(cal.time))
             if (getHistory(context).any { it.drawDateKey == periodKey }) return@repeat
-            val day = "%02d".format(cal.get(Calendar.DAY_OF_MONTH))
-            val month = "%02d".format(cal.get(Calendar.MONTH) + 1)
-            val year = "%04d".format(cal.get(Calendar.YEAR))
+            val day = periodKey.substring(8, 10)
+            val month = periodKey.substring(5, 7)
+            val year = periodKey.substring(0, 4)
             when (val r = fetchGloPostForPeriod(day, month, year, periodKey)) {
                 is FetchResult.Success -> appendToHistory(context, r.data)
                 is FetchResult.Failure -> { /* leave this period missing; next poll retries */ }
