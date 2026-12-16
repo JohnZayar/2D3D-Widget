@@ -620,7 +620,15 @@ private fun HomeScreen(
         while (true) {
             try {
                 val today = dateFmt.format(NetworkTime.now().time)
-                ServerApi.fetchSlots(today)?.forEach { (slotKey, serverSlot) ->
+                val fetched = ServerApi.fetchSlots(today)
+                // v1.4.14: closed day — blank cards + purge poisoned
+                // local slots (Dec 16 showed Dec 15's 94 as today's
+                // 12:01 and 4:30). Server says closed, local must obey.
+                if (fetched != null && MarketSchedule.isClosedDayNow(today)) {
+                    slot1 = null; slot2 = null; slot0930 = null; slot1400 = null
+                    HistoryStore.deleteDay(context, today)
+                }
+                fetched?.forEach { (slotKey, serverSlot) ->
                     // v1.4.7: a history-backfilled slot (server v1.3.1)
                     // has no tick, so there is nothing to persist to the
                     // local tick store — the 30 s server sync keeps the

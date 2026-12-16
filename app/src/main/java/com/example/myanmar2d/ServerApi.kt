@@ -132,6 +132,12 @@ object ServerApi {
     suspend fun fetchSlots(date: String): Map<String, ServerSlot>? = withContext(Dispatchers.IO) {
         try {
             val root = getJson("/api/slots?date=$date") ?: return@withContext null
+            // v1.4.14: closed day — remember it and return empty so the
+            // caller clears/purges any poisoned local slots for today.
+            if (root.optBoolean("closed", false)) {
+                MarketSchedule.serverClosedDate = date
+                return@withContext emptyMap()
+            }
             val slotsObj = root.optJSONObject("slots") ?: return@withContext null
             val out = mutableMapOf<String, ServerSlot>()
             for (key in listOf("0930", "1201", "1400", "1630")) {

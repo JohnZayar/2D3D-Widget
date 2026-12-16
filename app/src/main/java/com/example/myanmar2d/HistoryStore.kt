@@ -112,5 +112,16 @@ object HistoryStore {
         return set != baseline.set || value != baseline.value
     }
 
+    /** v1.4.14: purge a whole day (closed-day poison: frozen last close
+     *  captured as today's slots before the holiday was known). */
+    fun deleteDay(context: Context, date: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val dates = (prefs.getStringSet(KEY_DATES, emptySet()) ?: emptySet()).toMutableSet()
+        dates.remove(date)
+        val e = prefs.edit().putStringSet(KEY_DATES, dates)
+        for (k in listOf(SLOT_0930, SLOT_1201, SLOT_1400, SLOT_1630)) e.remove(slotRecordKey(date, k))
+        e.apply()
+    }
+
     private fun slotRecordKey(date: String, slotKey: String) = "slot|$date|$slotKey"
 }
