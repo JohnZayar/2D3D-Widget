@@ -484,7 +484,7 @@ class OverlayTickerService : Service() {
 
         // Overlay is meant to feel closer to real-time than the pull-down
         // notification, but still avoids hammering the source site.
-        const val POLL_INTERVAL_MS = 10_000L
+        const val POLL_INTERVAL_MS = 2_000L
 
         // v1.4.6: gold/dollar prices and the server Thai value refresh at
         // most every 5 minutes (the ticker rebuilds every 10 s).

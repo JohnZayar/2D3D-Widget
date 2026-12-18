@@ -171,7 +171,7 @@ private fun AppRoot() {
                 // v1.4.12: closed day — blank Live, no scrape fallback.
                 livePreview = if (server.closed) null
                     else LivePreview(server.set, server.value, server.date, server.time)
-                delay(5000)
+                delay(1000)
                 continue
             }
             if (MarketSchedule.isWeekendNow()) {
